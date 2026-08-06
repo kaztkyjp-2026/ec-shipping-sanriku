@@ -1508,7 +1508,9 @@ s1Convert.addEventListener('click', async () => {
   if (s1RakutenParsed) {
     const item = document.createElement('div');
     try {
-      const rData  = buildRakutenPickingData(s1RakutenParsed.groups);
+      // 出荷対象判定（classifyRakutenOrder）で 'scheduled'（お届け日が本日+4日以降）は
+      // orders から外れる＝B2 CSVにも入らない。除外分は下の警告ブロックで明示する。
+      const rData  = buildRakutenPickingData(s1RakutenParsed.groups, new Date());
       const sender = getRakutenSenderStore(stores);
       if (!sender) throw new Error('依頼主設定がありません（設定タブから登録してください）');
       const usable = rData.orders.filter(o => rakutenInvoiceCode(o) !== '');
@@ -1517,6 +1519,11 @@ s1Convert.addEventListener('click', async () => {
       item.className = 'result-item success';
       item.textContent = `✓ 楽天市場：${rakutenB2Rows.length}件（依頼主: ${sender.name}）`;
       s1Results.appendChild(item);
+      renderRakutenWarningSection(s1Results, 's1-rk-scheduled',
+        `📅 楽天市場：お届け日指定が先（本日+4日以降）のためB2から除外（予定分）: ${rData.scheduled.length}件`,
+        ['注文番号', 'お届け日', '商品名'],
+        rData.scheduled.map(g => [g.orderNumber, g.desiredDeliveryDate || '',
+          (g.lines[0] ? g.lines[0].name : '') + (g.lines.length > 1 ? ` 他${g.lines.length - 1}点` : '')]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-rk-unknown',
         `⚠ 楽天市場：配送方法が不明のためB2から除外（手動対応してください）: ${noCode.length}件`,
         ['注文番号', '配送方法'],
@@ -1887,7 +1894,19 @@ function parseRakutenCsv(csvText) {
     const qty = parseInt(gc(row, '個数') || '1', 10) || 1;
 
     if (!groups.has(orderNumber)) {
+      // 注文単位の値（明細行では同一値の繰り返し）。出荷対象判定・B2転記・バッジ表示用。
+      const desiredDeliveryDate = gc(row, 'お届け日指定') || null;   // 空文字は「指定なし」= null
+      const shipTypeIsNekopos = (shipType === 'ネコポス');
+      // ネコポス（追跡可能メール便）は日時指定に対応していない → 要確認へ合流（注文単位で1回）
+      if (shipTypeIsNekopos && desiredDeliveryDate) {
+        needsCheck.push({ orderNumber,
+          memo: `⚠ ネコポスは日時指定に対応していません（お届け日 ${desiredDeliveryDate}）`, productName });
+      }
       groups.set(orderNumber, { orderNumber, shipMethodRaw: method, shipType, lines: [],
+        shipInstructedAt: gc(row, '発送指示日時'),
+        desiredDeliveryDate,
+        desiredDeliveryTime: gc(row, 'お届け時間帯'),   // '0'=時間帯指定なし／'1416' 等=時間帯コード
+        orderType: gc(row, '注文種別'),                 // '1'=通常／'4'=定期（他は生の値のまま扱う）
         // B2クラウド取込CSV生成（S1統合）用のお届け先情報。ピッキング表示では未使用。
         recipient: {
           lastName:  gc(row, '送付先姓'),
@@ -1905,11 +1924,45 @@ function parseRakutenCsv(csvText) {
   return { groups: Array.from(groups.values()), mcfExcluded, needsCheck, unknownMethods };
 }
 
-// groups → 表示データ。total クラスタ（注文数降順）に R-001… を採番し、
+// 出荷対象判定：お届け日指定（desiredDeliveryDate）と本日（today）から注文を区分する。
+// today は Date（呼び出し側が new Date() を渡す。テストで日付を差し替えられるよう引数化）。
+// 戻り値: { category: 'today'|'delayed'|'scheduled', isLastChance }
+//   'today'     … 本日出荷対象（指定なし／お届け日が本日〜本日+3日）
+//                 お届け日 = 本日+3日 のときは isLastChance=true（本日が最終出荷日）
+//   'delayed'   … お届け日を過ぎている（本日出荷対象に含め、最優先警告）
+//   'scheduled' … お届け日が本日+4日以降（本日はピッキング対象外の予定分）
+// 日付比較はミリ秒差分ではなく年月日のみの暦日ベース（UTC日番号化）で行う。
+// Date.parse('yyyy-mm-dd') はUTC解釈でタイムゾーンにより±1日ずれるため使わない。
+function classifyRakutenOrder(order, today) {
+  const d = order.desiredDeliveryDate;
+  if (!d) return { category: 'today', isLastChance: false };
+  const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(String(d).trim());
+  if (!m) {
+    // 想定外の書式：出荷を止めない側に倒して本日扱い（早すぎる出荷の方が出荷漏れより安全）
+    console.warn('[classifyRakutenOrder] お届け日指定を解釈できません:', d, order.orderNumber);
+    return { category: 'today', isLastChance: false };
+  }
+  const dDay = Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000;                              // 暦日番号（TZ非依存）
+  const tDay = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) / 86400000;
+  if (dDay < tDay)     return { category: 'delayed',   isLastChance: false };
+  if (dDay <= tDay + 3) return { category: 'today',    isLastChance: dDay === tDay + 3 };
+  return { category: 'scheduled', isLastChance: false };
+}
+
+// groups → 表示データ。classifyRakutenOrder（today 基準）で出荷対象を絞り込み、
+//   orders    … ピッキング対象（'today' ＋ 'delayed'。delayed/isLastChance フラグ付き＝表示側で強調）
+//   scheduled … お届け日が本日+4日以降の予定分（画面表示用。ピッキング・B2 CSV対象には含めない）
+// total クラスタ（注文数降順）の R-001… 採番はピッキング対象注文のみが母集団。
 // 各注文明細行にも同じ R番号を付与する（Amazon側 buildSkuNumberMap とは完全独立）。
-function buildRakutenPickingData(groups) {
-  const clusters = new Map();
+function buildRakutenPickingData(groups, today) {
+  const pickGroups = [], scheduled = [];
   for (const g of groups) {
+    const cls = classifyRakutenOrder(g, today);
+    if (cls.category === 'scheduled') { scheduled.push(g); continue; }
+    pickGroups.push({ g, delayed: cls.category === 'delayed', isLastChance: cls.isLastChance });
+  }
+  const clusters = new Map();
+  for (const { g } of pickGroups) {
     const seen = new Set();
     for (const l of g.lines) {
       if (!clusters.has(l.sku)) clusters.set(l.sku, { sku: l.sku, name: l.name, skuInfo: l.skuInfo || '', totalQty: 0, orderCount: 0 });
@@ -1923,12 +1976,16 @@ function buildRakutenPickingData(groups) {
     (b.orderCount - a.orderCount) || String(a.sku).localeCompare(String(b.sku)));
   const numMap = new Map();
   total.forEach((c, i) => { c.num = 'R-' + String(i + 1).padStart(3, '0'); numMap.set(c.sku, c.num); });
-  const orders = groups.map(g => ({
+  const orders = pickGroups.map(({ g, delayed, isLastChance }) => ({
     orderNumber: g.orderNumber, shipType: g.shipType, shipMethodRaw: g.shipMethodRaw,
     recipient: g.recipient,   // B2行生成（S1統合）用に引き継ぐ
+    shipInstructedAt: g.shipInstructedAt,
+    desiredDeliveryDate: g.desiredDeliveryDate, desiredDeliveryTime: g.desiredDeliveryTime,
+    orderType: g.orderType,
+    delayed, isLastChance,
     lines: g.lines.map(l => ({ ...l, num: numMap.get(l.sku) || '' }))
   }));
-  return { total, orders };
+  return { total, orders, scheduled };
 }
 
 // 宅配便注文の配送方法選択（注文番号→'宅急便コンパクト'|'宅急便'）。既定はコンパクト。
@@ -1992,6 +2049,10 @@ function buildRakutenB2Row(order, shipDate, store) {
   row[0]  = order.orderNumber;
   row[1]  = rakutenInvoiceCode(order);
   row[4]  = shipDate;
+  row[5]  = order.desiredDeliveryDate || '';   // お届け予定日：RMSお届け日指定（yyyy-mm-dd）をそのまま。指定なしは空
+  // 配達時間帯：RMSお届け時間帯をパススルー。'0'=時間帯指定なし → 空欄。
+  // TODO: B2側の配達時間帯コード体系を実データで確認後、必要なら変換マップを追加
+  row[6]  = (order.desiredDeliveryTime === '0') ? '' : (order.desiredDeliveryTime || '');
   row[8]  = [r.phone1, r.phone2, r.phone3].filter(Boolean).join('-');
   row[10] = [r.postal1, r.postal2].filter(Boolean).join('-');
   row[11] = fullAddress; row[12] = building;
@@ -2111,7 +2172,7 @@ function renderRakutenPickingHTML(data) {
 }
 
 // 汎用警告ブロック（見出し＋トグル開閉テーブル）。楽天市場画面用。
-// kind: 'error'＝赤（.result-item.error）／ 'warn'＝黄（.warning系配色）
+// kind: 'error'＝赤（.result-item.error）／ 'orange'＝橙（最終出荷日警告用）／ 'warn'＝黄（.warning系配色）
 function renderRakutenWarningSection(container, id, headText, columns, rows, kind) {
   if (!rows || !rows.length) return;   // 0件なら何も描画しない
   const wrap = document.createElement('div');
@@ -2121,6 +2182,9 @@ function renderRakutenWarningSection(container, id, headText, columns, rows, kin
   const head = document.createElement('div');
   if (kind === 'error') {
     head.className = 'result-item error';
+  } else if (kind === 'orange') {
+    head.className = 'result-item';
+    head.style.cssText = 'display:block;background:#fff7ed;border:1px solid #fdba74;color:#9a3412;';
   } else {
     head.className = 'result-item';
     head.style.cssText = 'display:block;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;';
@@ -2172,29 +2236,55 @@ function renderRakutenResults(parsed) {
   rArea.innerHTML = '';
   rakutenShipChoice.clear();
 
-  const data = buildRakutenPickingData(parsed.groups);
+  const data = buildRakutenPickingData(parsed.groups, new Date());
   const lineCount = parsed.groups.reduce((a, g) => a + g.lines.length, 0);
+  // 注文の代表商品名（警告テーブル用）：先頭明細＋点数
+  const firstName = o => (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '');
 
   const okItem = document.createElement('div');
   okItem.className = 'result-item success';
-  okItem.textContent = `✓ 楽天市場：${parsed.groups.length}注文 ／ ${lineCount}明細を読み込みました`;
+  okItem.textContent = `✓ 楽天市場：${parsed.groups.length}注文 ／ ${lineCount}明細を読み込みました`
+    + (data.scheduled.length ? `（うち予定 ${data.scheduled.length}注文は本日のピッキング対象外）` : '');
   rResults.appendChild(okItem);
 
-  // 警告（0件のブロックは表示されない）
+  // 警告（0件のブロックは表示されない）。遅延＝最優先のためリスト最上部・赤。
+  const delayedOrders = data.orders.filter(o => o.delayed);
+  const lastChanceOrders = data.orders.filter(o => o.isLastChance);
+  renderRakutenWarningSection(rResults, 'r-warn-delayed',
+    `⚠ 遅延：お届け日を過ぎています（最優先で出荷してください）: ${delayedOrders.length}件`,
+    ['注文番号', 'お届け日', '商品名'],
+    delayedOrders.map(o => [o.orderNumber, o.desiredDeliveryDate || '', firstName(o)]), 'error');
+  renderRakutenWarningSection(rResults, 'r-warn-lastchance',
+    `⏰ 本日中に出荷が必要（お届け日 = 本日+3日 ＝ 最終出荷日): ${lastChanceOrders.length}件`,
+    ['注文番号', 'お届け日', '商品名'],
+    lastChanceOrders.map(o => [o.orderNumber, o.desiredDeliveryDate || '', firstName(o)]), 'orange');
   renderRakutenWarningSection(rResults, 'r-warn-mcf',
     `⚠ MCF出荷分（CONSUMER-）のため除外: ${parsed.mcfExcluded.length}件`,
     ['注文番号', 'ひとことメモ', '商品名'],
     parsed.mcfExcluded.map(x => [x.orderNumber, x.memo, x.productName]), 'error');
   renderRakutenWarningSection(rResults, 'r-warn-check',
-    `⚠ 要確認（ひとことメモあり・対象には含めています）: ${parsed.needsCheck.length}件`,
-    ['注文番号', 'ひとことメモ', '商品名'],
+    `⚠ 要確認（対象には含めています）: ${parsed.needsCheck.length}件`,
+    ['注文番号', '内容', '商品名'],
     parsed.needsCheck.map(x => [x.orderNumber, x.memo, x.productName]), 'warn');
   renderRakutenWarningSection(rResults, 'r-warn-unknown',
     `⚠ 未知の配送方法（除外はしていません）: ${parsed.unknownMethods.length}件`,
     ['注文番号', '配送方法', '商品名'],
     parsed.unknownMethods.map(x => [x.orderNumber, x.method, x.productName]), 'warn');
+  // 予定分（お届け日が本日+4日以降）＝本日のピッキング対象・B2 CSV対象に含めない
+  renderRakutenWarningSection(rResults, 'r-warn-scheduled',
+    `📅 予定：お届け日が先のため本日のピッキング対象外です: ${data.scheduled.length}件`,
+    ['注文番号', 'お届け日', '商品名'],
+    data.scheduled.map(g => [g.orderNumber, g.desiredDeliveryDate || '', firstName(g)]), 'warn');
 
   if (!parsed.groups.length) return;
+  if (!data.orders.length) {
+    const noPick = document.createElement('div');
+    noPick.className = 'result-item';
+    noPick.style.cssText = 'display:block;background:#f4f4f4;border:1px solid #ddd;color:#555;';
+    noPick.textContent = '本日出荷対象の注文はありません（全件が予定分です）';
+    rResults.appendChild(noPick);
+    return;
+  }
 
   // ピッキングリスト本体
   const sec = document.createElement('div');
@@ -2215,7 +2305,9 @@ function renderRakutenResults(parsed) {
       <td class="rp-qty">${esc(t.orderCount)}</td>
     </tr>`).join('');
 
-  const orderRows = data.orders.map(o => {
+  // 遅延（delayed）注文を最上部へ（表示順のみ。B2 CSVの行順＝data.ordersの並びは変えない）
+  const displayOrders = [...data.orders].sort((a, b) => (b.delayed ? 1 : 0) - (a.delayed ? 1 : 0));
+  const orderRows = displayOrders.map(o => {
     const shipCell = (o.shipType === '宅配便')
       ? `<select class="rp-ship" data-order="${esc(o.orderNumber)}">
            <option value="${RAKUTEN_COMPACT}" selected>${RAKUTEN_COMPACT}</option>
@@ -2227,7 +2319,22 @@ function renderRakutenResults(parsed) {
     const lines = o.lines.map(l =>
       `<div class="rp-line">${thumbInner(l.sku)} <span class="rp-num">${esc(l.num)}</span> ×${esc(l.quantity)}　${esc(l.name)}${subLine(l.skuInfo, l.sku)}</div>`
     ).join('');
-    return `<tr><td class="rp-oid">${esc(o.orderNumber)}</td><td>${lines}</td><td class="rp-shipcell">${shipCell}</td></tr>`;
+    // 遅延=赤／最終出荷日=橙の行強調＋警告文。それ以外でお届け日指定があれば小さく日付を出す
+    let rowStyle = '', alertLine = '';
+    if (o.delayed) {
+      rowStyle = ' style="background:#fef2f2;"';
+      alertLine = `<div class="rp-alert-delayed">⚠ 遅延：お届け日 ${esc(o.desiredDeliveryDate)} を過ぎています</div>`;
+    } else if (o.isLastChance) {
+      rowStyle = ' style="background:#fff7ed;"';
+      alertLine = `<div class="rp-alert-last">本日中に出荷が必要（お届け日 ${esc(o.desiredDeliveryDate)}）</div>`;
+    } else if (o.desiredDeliveryDate) {
+      alertLine = `<div class="rp-dd">📅 お届け日 ${esc(o.desiredDeliveryDate)}${
+        (o.desiredDeliveryTime && o.desiredDeliveryTime !== '0') ? `（時間帯 ${esc(o.desiredDeliveryTime)}）` : ''}</div>`;
+    }
+    // 注文種別バッジ：'1'（通常）以外に表示。'4'=定期、未知の値は生のまま表示（握りつぶさない）
+    const badge = (o.orderType && o.orderType !== '1')
+      ? `<span class="rp-badge">${esc(o.orderType === '4' ? '定期' : o.orderType)}</span>` : '';
+    return `<tr${rowStyle}><td class="rp-oid">${esc(o.orderNumber)}${badge}</td><td>${alertLine}${lines}</td><td class="rp-shipcell">${shipCell}</td></tr>`;
   }).join('');
 
   sec.innerHTML = `
@@ -2250,6 +2357,11 @@ function renderRakutenResults(parsed) {
       #r-picking-list .rp-ship { font-size:13px; padding:3px 6px; }
       #r-picking-list .rp-fixed { font-weight:600; color:#166534; }
       #r-picking-list .rp-unknown { font-weight:600; color:#991b1b; }
+      #r-picking-list .rp-alert-delayed { color:#b91c1c; font-weight:700; padding:2px 0; }
+      #r-picking-list .rp-alert-last { color:#c2410c; font-weight:700; padding:2px 0; }
+      #r-picking-list .rp-dd { color:#555; font-size:12px; padding:2px 0; }
+      #r-picking-list .rp-badge { display:inline-block; margin-left:6px; padding:1px 6px;
+        font-size:11px; border-radius:9999px; background:#e0e7ff; color:#3730a3; font-weight:600; }
       #r-picking-list h3 { font-size:14px; margin:10px 0 6px; }
     </style>
     <h3>🛒 楽天市場ピッキングリスト（商品別合計）</h3>
