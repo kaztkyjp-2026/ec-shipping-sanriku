@@ -1410,8 +1410,11 @@ ${totalUnits.slice(1).map((s, i) => `  <div class="pg-unit" data-ph="${PAGE_BODY
       <h1>📋 梱包・発送明細${suf}</h1>
       <p class="summary" style="margin:0">${detailSummary}</p>
     </div>
-${amazonDetailSection}${rakutenDetailSection}
+${amazonDetailSection}
   </div>
+${rakutenDetailSection ? `  <div class="pg-unit" data-ph="${PAGE_BODY_MM.landscape}">
+${rakutenDetailSection}
+  </div>` : ''}
 </section>
 
 <script>
