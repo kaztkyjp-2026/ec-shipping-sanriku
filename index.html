@@ -4784,7 +4784,7 @@ async function s1ConvertRun(auth) {
         `⚠ 要確認：住所文字数超過（自動対応不可）: ${hasIssue('addrOverflowUnresolved').length}件`,
         issueCols, hasIssue('addrOverflowUnresolved').map(issueRow), 'error');
       renderRakutenWarningSection(s1Results, 's1-rk-bldg-over',
-        `⚠ 要確認：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・そのまま出力しています）: ${hasIssue('buildingOverflow').length}件`,
+        `⚠ 要確認：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・B2 に収める処理（空白を詰める・建物の名前を住所欄へ移す）に回します。結果は下の一覧）: ${hasIssue('buildingOverflow').length}件`,
         issueCols, hasIssue('buildingOverflow').map(issueRow), 'warn');
       renderRakutenWarningSection(s1Results, 's1-rk-addr-split',
         `📍 住所が全角${B2_ADDRESS_LIMIT}文字を超えたため建物名欄へ自動振り分けしました（番地の途中で割れる場合があります。印字内容を確認してください）: ${hasIssue('addrSplit').length}件`,
@@ -4883,7 +4883,7 @@ async function s1ConvertRun(auth) {
         `⚠ 要確認（Yahoo!ショッピング）：住所文字数超過（自動対応不可）: ${hasIssue('addrOverflowUnresolved').length}件`,
         issueCols, hasIssue('addrOverflowUnresolved').map(issueRow), 'error');
       renderRakutenWarningSection(s1Results, 's1-yh-bldg-over',
-        `⚠ 要確認（Yahoo!ショッピング）：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・そのまま出力しています）: ${hasIssue('buildingOverflow').length}件`,
+        `⚠ 要確認（Yahoo!ショッピング）：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・B2 に収める処理（空白を詰める・建物の名前を住所欄へ移す）に回します。結果は下の一覧）: ${hasIssue('buildingOverflow').length}件`,
         issueCols, hasIssue('buildingOverflow').map(issueRow), 'warn');
       renderRakutenWarningSection(s1Results, 's1-yh-addr-split',
         `📍 Yahoo!ショッピング：住所が全角${B2_ADDRESS_LIMIT}文字を超えたため建物名欄へ自動振り分けしました（番地の途中で割れる場合があります。印字内容を確認してください）: ${hasIssue('addrSplit').length}件`,
@@ -4985,7 +4985,7 @@ async function s1ConvertRun(auth) {
         `⚠ 要確認（メルカリShops）：住所文字数超過（自動対応不可）: ${hasIssue('addrOverflowUnresolved').length}件`,
         issueCols, hasIssue('addrOverflowUnresolved').map(issueRow), 'error');
       renderRakutenWarningSection(s1Results, 's1-mc-bldg-over',
-        `⚠ 要確認（メルカリShops）：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・そのまま出力しています）: ${hasIssue('buildingOverflow').length}件`,
+        `⚠ 要確認（メルカリShops）：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・B2 に収める処理（空白を詰める・建物の名前を住所欄へ移す）に回します。結果は下の一覧）: ${hasIssue('buildingOverflow').length}件`,
         issueCols, hasIssue('buildingOverflow').map(issueRow), 'warn');
       renderRakutenWarningSection(s1Results, 's1-mc-addr-split',
         `📍 メルカリShops：住所が全角${B2_ADDRESS_LIMIT}文字を超えたため建物名欄へ自動振り分けしました（番地の途中で割れる場合があります。印字内容を確認してください）: ${hasIssue('addrSplit').length}件`,
@@ -5080,7 +5080,7 @@ async function s1ConvertRun(auth) {
         `⚠ 要確認（Qoo10）：住所文字数超過（自動対応不可）: ${hasIssue('addrOverflowUnresolved').length}件`,
         issueCols, hasIssue('addrOverflowUnresolved').map(issueRow), 'error');
       renderRakutenWarningSection(s1Results, 's1-qo-bldg-over',
-        `⚠ 要確認（Qoo10）：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・そのまま出力しています）: ${hasIssue('buildingOverflow').length}件`,
+        `⚠ 要確認（Qoo10）：建物名欄が文字数上限超過（全角${B2_BUILDING_LIMIT}文字上限・B2 に収める処理（空白を詰める・建物の名前を住所欄へ移す）に回します。結果は下の一覧）: ${hasIssue('buildingOverflow').length}件`,
         issueCols, hasIssue('buildingOverflow').map(issueRow), 'warn');
       renderRakutenWarningSection(s1Results, 's1-qo-addr-split',
         `📍 Qoo10：住所が全角${B2_ADDRESS_LIMIT}文字を超えたため建物名欄へ自動振り分けしました（番地の途中で割れる場合があります。印字内容を確認してください）: ${hasIssue('addrSplit').length}件`,
@@ -5179,7 +5179,26 @@ async function s1ConvertRun(auth) {
   // 照合で除外した注文は、ピッキングリスト＋梱包・発送明細の対象からも外す（照合なしで出力のときは全件のまま）。
   // ヤフショ・メルカリ・Qoo10 のピッキングデータは楽天と同じ形のため、照合の除外は essPickingRakutenExcluding で行う
   // （Qoo10 の照合キーはお客様管理番号 qoo10-カート番号＝B2行の1列目）
-  await essB2Output([...amazonRows, ...rakutenB2Rows, ...yahooB2Rows, ...mercariB2Rows, ...qoo10B2Rows], dateStr, exclude => renderCombinedPickingButton(
+  // B2 に収める最終処理（全モール共通。fitB2Row）。収まらない・文字が欠ける組は赤、詰めた・移した組は黄の警告
+  const b2FitLog = [];
+  const b2AllRows = [...amazonRows, ...rakutenB2Rows, ...yahooB2Rows, ...mercariB2Rows, ...qoo10B2Rows].map(r => fitB2Row(r, b2FitLog));
+  {
+    const fitRow = x => [x.orderNumber, x.party, x.after.address, fullwidthCharLength(x.after.address),
+                         x.after.building, fullwidthCharLength(x.after.building)];
+    const fitCols = ['注文番号', '対象', '住所欄', '住所（全角換算）', '建物名欄', '建物名（全角換算）'];
+    const failed = b2FitLog.filter(x => x.failed);
+    renderRakutenWarningSection(s1Results, 's1-b2fit-failed',
+      `⚠ 要確認：B2 の上限（住所欄 全角${B2_ADDRESS_LIMIT}文字・建物名欄 全角${B2_BUILDING_LIMIT}文字）に収まりません。値は変えずに出力しています（B2 の取り込みでエラーになります。B2 で住所・建物名を直してください）: ${failed.length}件`,
+      fitCols, failed.map(fitRow), 'error');
+    const adjusted = b2FitLog.filter(x => !x.failed && x.method);
+    const methodText = ['', '1 空白を詰めた', '2 空白を消した', '3 建物の名前を住所欄へ移した'];
+    renderRakutenWarningSection(s1Results, 's1-b2fit-adjusted',
+      `📍 建物名欄が B2 の上限（全角${B2_BUILDING_LIMIT}文字）を超えたため、空白を詰める・建物の名前を住所欄へ移すで収めました（印字内容を確認してください）: ${adjusted.length}件`,
+      ['注文番号', '対象', '方法', '住所欄', '住所（全角換算）', '建物名欄', '建物名（全角換算）'],
+      adjusted.map(x => [x.orderNumber, x.party, methodText[x.method], x.after.address, fullwidthCharLength(x.after.address),
+                         x.after.building, fullwidthCharLength(x.after.building)]), 'warn');
+  }
+  await essB2Output(b2AllRows, dateStr, exclude => renderCombinedPickingButton(
     essPickingAmazonExcluding(amazonPickSrc, exclude), essPickingRakutenExcluding(rakutenPicking, exclude), pickLoad,
     essPickingRakutenExcluding(yahooPicking, exclude), essPickingRakutenExcluding(mercariPicking, exclude),
     essPickingRakutenExcluding(qoo10Picking, exclude)), cpRecs);
@@ -6873,6 +6892,11 @@ function normalizeJapanesePhone(raw) {
 // お届け先住所＝全角32文字、建物名＝全角16文字。
 const B2_ADDRESS_LIMIT  = 32;
 const B2_BUILDING_LIMIT = 16;
+// 上の上限を fullwidthCharLength の単位（全角2・半角1。以下「u」）に直した値。判定・分割は必ずこちらで比べる
+// （badgefix・Kaz 決定 2026-11-20。以前は全角の字数をそのまま u と比べており、実際の上限の半分で判定していた）。
+// B2 は半角を 0.5 字と数える（2026-11-20 に発行済データで確認：建物名欄 29〜32u・17字以上がそのまま通り、33u 以上は通らない）。
+const B2_ADDRESS_LIMIT_U  = B2_ADDRESS_LIMIT * 2;    // 64u
+const B2_BUILDING_LIMIT_U = B2_BUILDING_LIMIT * 2;   // 32u
 
 // 全角換算の文字数。半角（ASCII・半角カナ）を1、それ以外を2として数える。
 // cp932ByteLength（CP932実バイト数の概算）とは別関数として持つ。上限が実バイト数ではなく
@@ -6907,6 +6931,9 @@ function splitByFullwidthLength(str, limit) {
 // 都道府県・市区町村の空白は消す。楽天・ヤフショ・メルカリ・Qoo10 の B2（buildRakutenAddress）と
 // クリックポスト（buildClickpostRow の Amazon 以外）が使う。Amazon（住所1〜3 が別の列）は使わない。
 const ADDR_SPLIT_RE = /[0-9０-９番号地][ 　]+/;
+// B2（buildRakutenAddress）用：空白の後ろが「-」「－」「ー」「‐」で始まるときは分けない（「9-99-9 -999」型。badgefix R-B3）。
+// クリックポスト（buildClickpostRow）は ADDR_SPLIT_RE のまま（クリックポストの出力は変えない）
+const ADDR_SPLIT_RE_B2 = /[0-9０-９番号地][ 　]+(?![ 　\-－ー‐])/;
 // 分けたことを知らせる文言（B2 は警告一覧の見出し、クリックポストは注文ごとの黄の警告）
 const ADDR_SPLIT_AT_SPACE_TEXT = '住所を番地の後ろの空白で住所欄と建物名欄に分けました';
 const ADDR_SPLIT_AT_SPACE_TEXT_CP = '住所を番地の後ろの空白で住所と建物名に分けました（建物名は住所の次の行から入れています）';
@@ -6917,10 +6944,10 @@ function joinAddress12(a1, a2) {
   const x = String(a1 == null ? '' : a1), y = String(a2 == null ? '' : a2);
   return (x && y) ? x + ' ' + y : x + y;
 }
-function splitAddressAtSpace(pref, city, rest) {
+function splitAddressAtSpace(pref, city, rest, re = ADDR_SPLIT_RE) {
   const strip = s => String(s == null ? '' : s).replace(/[ 　]/g, '');
   const r = String(rest == null ? '' : rest).replace(/^[ 　]+|[ 　]+$/g, '');
-  const m = ADDR_SPLIT_RE.exec(r);
+  const m = re.exec(r);
   const head = m ? r.slice(0, m.index + 1) : r;
   const tail = m ? r.slice(m.index + m[0].length) : '';
   const built = buildAddress(strip(pref), strip(city), strip(head), '', '');
@@ -6939,12 +6966,12 @@ function splitAddressAtSpace(pref, city, rest) {
 // ※裏付けとなる実データが未入手のため想定に基づく事前対策。運用でエラーが観測された
 //   時点で再調整する前提（Kaz確認済み）。過検知で出荷を止めないことを優先する。
 function buildRakutenAddress(pref, city, rest) {
-  const sp = splitAddressAtSpace(pref, city, rest);
+  const sp = splitAddressAtSpace(pref, city, rest, ADDR_SPLIT_RE_B2);
   let addr = sp.address, bldg = sp.building;
   const issues = [];
   // 番地の後ろの空白で住所欄と建物名欄に分けた（目視確認に回す。出力は止めない）
   if (sp.split) issues.push('addrSplitAtSpace');
-  if (fullwidthCharLength(addr) > B2_ADDRESS_LIMIT) {
+  if (fullwidthCharLength(addr) > B2_ADDRESS_LIMIT_U) {
     if (bldg) {
       // 建物名欄が既に埋まっている＝振り分け先が無い（番地の後ろの空白で建物名を分けた注文で起きる）
       issues.push('addrOverflowBuildingUsed');
@@ -6952,16 +6979,78 @@ function buildRakutenAddress(pref, city, rest) {
       // 上限ちょうどの位置で機械的に切るため、番地や建物名の途中で割れて印字内容が
       // 変わりうる（実データで '…17-13-18' が '…17-1' + '3-18…' に割れる例を確認）。
       // 出力は止めないが、振り分けが起きたこと自体を必ず知らせて目視確認に回す。
-      const [head, tail] = splitByFullwidthLength(addr, B2_ADDRESS_LIMIT);
+      const [head, tail] = splitByFullwidthLength(addr, B2_ADDRESS_LIMIT_U);
       addr = head; bldg = tail;
       issues.push('addrSplit');
       // 分割後は必ず上限以内に収まるため通常ここは通らない。分割方法を変えたときに
       // 超過を見逃さないための保険。
-      if (fullwidthCharLength(addr) > B2_ADDRESS_LIMIT) issues.push('addrOverflowUnresolved');
+      if (fullwidthCharLength(addr) > B2_ADDRESS_LIMIT_U) issues.push('addrOverflowUnresolved');
     }
   }
-  if (fullwidthCharLength(bldg) > B2_BUILDING_LIMIT) issues.push('buildingOverflow');
+  // 建物名欄の上限超過は、B2用CSVを出す直前の fitB2Fields が詰める・移す・赤の警告で扱う（badgefix 2026-11-20）。
+  // ここでは今までどおり印を積むが、警告一覧の文言は「B2 に収める処理に回します」に変えた
+  if (fullwidthCharLength(bldg) > B2_BUILDING_LIMIT_U) issues.push('buildingOverflow');
   return { fullAddress: addr, building: bldg, issues };
+}
+
+// B2 に収める最終処理（全モール共通。badgefix R-B2・Kaz 決定 2026-11-20）。
+// （住所欄, 建物名欄）の組を受け取り、B2 の上限（住所欄 64u・建物名欄 32u）に収める。
+//   両方とも上限以内 → そのまま（method 0）
+//   建物名欄が上限以内で住所欄だけが超える → 値は変えずに失敗（赤の警告）
+//   建物名欄が超える → 次の順に試し、収まった最初の方法を使う
+//     1 … 建物名欄の連続した空白（半角・全角の混在を含む）を半角空白1つに縮める
+//     2 … 1 の上で、建物名欄の空白を消す（両側がどちらも数字の空白は消さない）
+//     3 … 1 の建物名欄を最後の空白で前後に分け、前の部分を住所欄の末尾へ移す（建物名欄には部屋番号が残る）。
+//          空白が無ければ末尾の部屋番号らしい部分（数字・-・－・ー・号・室・階・F・Ｆ・#・＃ の連続）より前を移す。
+//          移す部分の空白は 2 と同じ規則で消す。住所欄 64u 以下・建物名欄 32u 以下・建物名欄が空でない・
+//          住所欄の末尾と移した部分の先頭が両方とも数字ではない（数字同士がくっつかない）、のすべてを満たすときだけ採用
+//     どれでも収まらなければ値は変えずに失敗（赤の警告）
+//   どの方法でも、（住所欄＋建物名欄）から空白を除いたものが処理前と一致しなければ処理前の値に戻して失敗にする。
+// 戻り値 { address, building, method: 0〜3, failed: '' | 'overflow' | 'mismatch' }
+const B2_FIT_DIGIT = /[0-9０-９]/;
+function fitB2Fields(address, building) {
+  const a0 = String(address == null ? '' : address), b0 = String(building == null ? '' : building);
+  const fits = (a, b) => fullwidthCharLength(a) <= B2_ADDRESS_LIMIT_U && fullwidthCharLength(b) <= B2_BUILDING_LIMIT_U;
+  const noSp = s => s.replace(/[ 　]/g, '');
+  const keepDigitSpaces = s => s.replace(/[ 　]/g, (m, i, t) => (B2_FIT_DIGIT.test(t[i - 1] || '') && B2_FIT_DIGIT.test(t[i + 1] || '')) ? m : '');
+  const result = (a, b, method) => (noSp(a + b) === noSp(a0 + b0))
+    ? { address: a, building: b, method, failed: '' }
+    : { address: a0, building: b0, method: 0, failed: 'mismatch' };
+  if (fits(a0, b0)) return { address: a0, building: b0, method: 0, failed: '' };
+  if (fullwidthCharLength(b0) <= B2_BUILDING_LIMIT_U) return { address: a0, building: b0, method: 0, failed: 'overflow' };
+  const b1 = b0.replace(/[ 　]{2,}/g, ' ');
+  if (fits(a0, b1)) return result(a0, b1, 1);
+  const b2 = keepDigitSpaces(b1);
+  if (fits(a0, b2)) return result(a0, b2, 2);
+  const t = b1.replace(/^[ 　]+|[ 　]+$/g, '');
+  let front = '', back = '';
+  const sp = t.lastIndexOf(' ');
+  if (sp > 0) { front = t.slice(0, sp); back = t.slice(sp + 1); }
+  else if (sp < 0) {
+    const m = /[0-9０-９\-－ー号室階FＦ#＃]+$/.exec(t);
+    if (m && m.index > 0) { front = t.slice(0, m.index); back = m[0]; }
+  }
+  if (front && back) {
+    const moved = keepDigitSpaces(front).replace(/^[ 　]+|[ 　]+$/g, '');
+    const a3 = a0 + moved;
+    const joinsDigits = B2_FIT_DIGIT.test(a0.slice(-1)) && B2_FIT_DIGIT.test(moved.slice(0, 1));
+    if (moved && !joinsDigits && fits(a3, back)) return result(a3, back, 3);
+  }
+  return { address: a0, building: b0, method: 0, failed: 'overflow' };
+}
+// B2 の行（95列）に fitB2Fields を通す。お届け先（11・12列）とご依頼主（22・23列）。行は作り直して返す（引数は変えない）。
+// log … [{ orderNumber, party, method, failed, before:{address,building}, after:{address,building} }] に変えた・失敗した組を積む
+function fitB2Row(row, log) {
+  const out = row.slice();
+  for (const [ia, ib, party] of [[11, 12, 'お届け先'], [22, 23, 'ご依頼主']]) {
+    const f = fitB2Fields(out[ia], out[ib]);
+    if (f.method || f.failed) {
+      log.push({ orderNumber: out[0], party, method: f.method, failed: f.failed,
+                 before: { address: out[ia], building: out[ib] }, after: { address: f.address, building: f.building } });
+    }
+    out[ia] = f.address; out[ib] = f.building;
+  }
+  return out;
 }
 
 // B2のご依頼主に何を使うか（注文単位）。判定は送付先一致フラグのみで、氏名比較はしない
