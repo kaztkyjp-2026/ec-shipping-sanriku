@@ -4491,6 +4491,7 @@ let s1Busy = false;
 // { shipDate:'YYYY-MM-DD', rows:[{ orderId, mall, storeIndex, storeName, cells, key, tracking? }], fileNames:[…] }。
 // ページ限り（localStorage には保存しない）。再出力で置き換え、入力の読み込み直しで null に戻す。
 let s1CpOutput = null;
+let s1ConvertTried = false;   // このページで STEP 1 の変換（B2用CSV・クリックポスト用CSV の出力）を押したか（cpreload）
 // ヤフショ：注文情報・商品情報の2ファイル（{ name, buffer, text }。text は decodeBuffer 済み）。どちらも必須（楽天の①②と同じ）。
 // s1YahooParsed は2ファイルがそろって結合できたときだけ入る（parseYahooFiles の結果）。変換はこれを使う
 let s1YahooOrderFile = null;
@@ -4787,6 +4788,7 @@ s1Convert.addEventListener('click', async () => {
 
 // 変換の本体（照合 → ダウンロード → 02 保存の完了まで待って戻る）
 async function s1ConvertRun(auth) {
+  s1ConvertTried = true;   // cpreload：このページで STEP 1 の出力をした（以後 STEP 2 は 06 から読み直さない）
   if (await auth === 'login') essRetryFailed('s1');
   const stores = loadStores();
   const [y, m, d] = s1ShipDate.value.split('-');
@@ -5321,6 +5323,7 @@ function s2HandleFiles(files) {
         updateS2ConvertEnabled();
         s2Results.innerHTML = '';
         s2RenderDupBand();   // 読み込み済みの全ファイルで計算し直す
+        s2CpMaybeReload();   // cpreload：STEP 1 の出力が画面に無ければ 06 から読み直す（ログイン済みのときだけ。読めたら照合し直す）
       }
     };
     reader.readAsArrayBuffer(file);
@@ -5354,7 +5357,8 @@ function s2CpApplyReports() {
   if (!s2CpReports.length) return;
   const rep = [];
   for (const f of s2CpReports) { try { rep.push(...s2CpReportRows(f.buffer)); } catch (_) {} }
-  const tool = (s1CpOutput && s1CpOutput.rows) || [];
+  const cpData = s2CpData();
+  const tool = (cpData && cpData.rows) || [];
   const count = (arr) => { const m = new Map(); for (const x of arr) m.set(x.key, (m.get(x.key) || 0) + 1); return m; };
   const repCount = count(rep), toolCount = count(tool);
   // 複数個口：同じキーの行がツール側に2行以上あっても、全部同じ注文番号で、レポート側の同じキーの行数と一致するなら通す
@@ -5390,31 +5394,37 @@ function s2CpApplyReports() {
 
 // 伝票番号欄の検証：数字以外を除いて12桁でない値、同じ番号が2行以上、を赤枠にする（空欄は赤枠にしない）
 function s2CpBadRows() {
-  const rows = (s1CpOutput && s1CpOutput.rows) || [];
+  const cpData = s2CpData();
+  const rows = (cpData && cpData.rows) || [];
   const seen = new Map();
   for (const r of rows) { const d = s2CpDigits(r.tracking); if (d) seen.set(d, (seen.get(d) || 0) + 1); }
   return new Set(rows.filter(r => { const d = s2CpDigits(r.tracking); return d && (d.length !== 12 || seen.get(d) > 1); }));
 }
 function s2CpValidate() {
   const el = document.getElementById('s2-cp');
-  if (!el || !s1CpOutput) return;
+  const cpData = s2CpData();
+  if (!el || !cpData) return;
   const bad = s2CpBadRows();
   el.querySelectorAll('input.cp-trk').forEach(inp => {
-    const r = s1CpOutput.rows[+inp.dataset.idx];
+    const r = cpData.rows[+inp.dataset.idx];
     inp.classList.toggle('cp-bad', !!r && bad.has(r));
   });
 }
 
-// 「クリックポストの伝票番号」欄。s1CpOutput に行があるときだけ描画する
+// 「クリックポストの伝票番号」欄。s1CpOutput（無ければ Drive の 06 から読み直したもの＝cpreload）に行があるときだけ描画する
 function s2RenderCp() {
   const el = document.getElementById('s2-cp');
   if (!el) return;
   el.innerHTML = '';
-  if (s1CpOutput && s1CpOutput.rows.length) {
+  const cpData = s2CpData();
+  // cpreload：読み直した／読み直せなかったことを欄の上に出す（s1CpOutput があるときは出さない）
+  if (!s1CpOutput && s2CpReload.status === 'ok') el.appendChild(s2CpReloadInfoItem('s2-cp-reload-note'));
+  else if (!s1CpOutput && s2CpReload.status === 'error') el.appendChild(s2CpReloadErrorItem('s2-cp-reload-err'));
+  if (cpData && cpData.rows.length) {
     const wrap = document.createElement('div');
     wrap.className = 'cp-wrap';
     const show = r => r ? `〒${r.postal}　${r.name}　${r.address}　${r.content}` : '';
-    const rowsHtml = s1CpOutput.rows.map((r, i) => `<tr>
+    const rowsHtml = cpData.rows.map((r, i) => `<tr>
         <td>${i + 1}</td><td>${esc(essMallLabel(r.storeName))}</td><td class="cp-oid">${esc(r.orderId)}</td>
         <td>${esc(r.cells[1])}</td><td>${esc(r.cells[0])}</td>
         <td><input type="text" class="cp-trk" inputmode="numeric" data-idx="${i}" data-order="${esc(r.orderId)}" value="${esc(r.tracking || '')}"></td>
@@ -5433,10 +5443,10 @@ function s2RenderCp() {
         #s2-cp .cp-trk.cp-bad { border:2px solid #dc2626; background:#fef2f2; }
         #s2-cp .cp-match { font-size:12px; color:#555; }
       </style>
-      <div class="section-label">クリックポストの伝票番号（${new Set(s1CpOutput.rows.map(r => r.orderId)).size}件・${s1CpOutput.rows.length}行：${esc(s1CpOutput.fileNames.join('・'))}）</div>
+      <div class="section-label">クリックポストの伝票番号（${new Set(cpData.rows.map(r => r.orderId)).size}件・${cpData.rows.length}行：${esc(cpData.fileNames.join('・'))}）</div>
       <div class="info-box">GoQ の［レポート出力］で落とした CSV を上のドロップ欄に入れると、レポートの全行とこの一覧の全行が宛先・内容品で1対1に一致したときだけ、伝票番号がまとめて入ります（1行でも合わなければ1件も入りません）。
         同じ注文の行が複数ある（N個口）ときは、宛先・内容品が同じ行がレポートにも同じ数だけあれば、その注文の行へ上から順に入ります。
-        この一覧は、同じ画面で STEP 1 のクリックポスト用CSVを出力したときに出ます。入らなかったときは、ラベルを見て12桁の伝票番号を入力してください。</div>
+        この一覧は、同じ画面で STEP 1 のクリックポスト用CSVを出力したとき（ページを読み込み直した後は、Drive の 06_クリックポスト から読み直したとき）に出ます。入らなかったときは、ラベルを見て12桁の伝票番号を入力してください。</div>
       <table class="cp-table">
         <thead><tr><th>行</th><th>店舗</th><th>注文番号</th><th>氏名</th><th>郵便番号</th><th>伝票番号</th><th>照合</th></tr></thead>
         <tbody>${rowsHtml}</tbody>
@@ -5444,7 +5454,7 @@ function s2RenderCp() {
     el.appendChild(wrap);
     wrap.querySelectorAll('input.cp-trk').forEach(inp => {
       inp.addEventListener('input', () => {
-        const r = s1CpOutput.rows[+inp.dataset.idx];
+        const r = cpData.rows[+inp.dataset.idx];
         if (!r) return;
         r.tracking = inp.value;
         r.trackingSrc = 'manual';   // 自動で入れた番号でも、手で直したら手入力扱い
@@ -5461,7 +5471,7 @@ function s2RenderCp() {
   }
   updateS2ConvertEnabled();
 }
-document.querySelector('.tab[data-tab="step2"]').addEventListener('click', () => s2RenderCp());
+document.querySelector('.tab[data-tab="step2"]').addEventListener('click', () => { s2RenderCp(); s2CpMaybeReload(); });
 
 // 06 の cp_trk の保存の状態（キー → { name, bytes, cpSrc, promise, r }）。ページ限り。s2IssuedSaves（03）と同じ扱い。
 //   'report:{ファイル名}' … GoQ のレポート（バイト列のまま）／'manual' … 手入力した伝票番号（注文番号,伝票番号）
@@ -5493,7 +5503,8 @@ function s2SaveCpReportIfReady(name, buffer) {
 
 // 「出荷通知ファイルを作る」を押せるか：発行済データが1本以上、またはクリックポストの伝票番号が12桁で1件以上
 function s2CpHasTracking() {
-  return !!(s1CpOutput && s1CpOutput.rows.some(r => s2CpDigits(r.tracking).length === 12));
+  const cpData = s2CpData();
+  return !!(cpData && cpData.rows.some(r => s2CpDigits(r.tracking).length === 12));
 }
 function updateS2ConvertEnabled() {
   s2Convert.disabled = s2Busy || !(s2Files.length > 0 || s2CpHasTracking());
@@ -5627,6 +5638,144 @@ function s2ReloadErrorItem(id, text) {
   el.id = id;
   el.style.fontWeight = '700';
   return el;
+}
+
+// ============================================================
+// STEP 2：クリックポストの伝票番号欄を、STEP 1 の出力が画面に無いとき Drive の 06_クリックポスト から作る（cpreload・2026-12-07）
+// STEP 1 はクリックポスト用CSV を出力したとき 06 に cp_csv（ダウンロードしたバイト列そのもの。40件で分けたときは _{n}）と
+// cp_out（注文番号・店舗・照合キー・出力時刻）を保存している。そこから s1CpOutput と同じ形（rows・shipDate・fileNames）を組み立てる。
+// 組み立てたデータは STEP 2 の中だけで使い、画面の STEP 1 の状態（s1CpOutput）には戻さない。
+// このページで STEP 1 の変換を押していたら（s1ConvertTried）読み直さない＝従来どおり s1CpOutput だけを使う。
+// ============================================================
+// status：'none'（未実行）｜'loading'｜'ok'（data あり）｜'empty'（06 にファイルが無い＝何も出さない）｜'error'（error に理由）
+const s2CpReload = { status: 'none', data: null, error: '', date: '', workDate: '', names: [], promise: null };
+function s2CpReloadAllowed() { return !s1CpOutput && !s1ConvertTried; }
+// STEP 2 が使うクリックポストのデータ：s1CpOutput、無ければ読み直したもの
+function s2CpData() {
+  if (s1CpOutput) return s1CpOutput;
+  return s2CpReloadAllowed() && s2CpReload.status === 'ok' ? s2CpReload.data : null;
+}
+// Drive の 06 を読める口があるか（Drive 未設定・読み取りの口が無い試験用の差し替えでは読まない＝従来どおり何も出さない）
+function s2CpReloadAvailable() {
+  const store = essStore();
+  if (!essIsTestStore() && !ESS_OAUTH_CLIENT_ID) return false;
+  return typeof store.listInputs === 'function' && typeof store.readFile === 'function';
+}
+// 店舗（cp_out の「店舗」＝cpRecs の storeName の保存値）→ mall。保存値は essMallLabel で表示名にしてから見分ける。
+// Amazon は店舗設定の依頼主名
+function s2CpMallOfStore(storeName) {
+  const label = essMallLabel(storeName);
+  return label === '楽天市場' ? 'rakuten' : label === 'Yahoo!ショッピング' ? 'yahoo' : label === 'メルカリShops' ? 'mercari'
+    : label === 'Qoo10' ? 'qoo10' : 'amazon';
+}
+// 純関数：cp_out（UTF-8）と、同じ回の cp_csv（[{ name, bytes }]。_{n} の順）→ s1CpOutput と同じ形の rows。
+// cp_csv の各行の照合キーが cp_out の照合キーと順に一致しなければ例外（別の回・壊れている）
+function s2CpBuildRows(outBytes, csvFiles, stores) {
+  const out = essCpUtf8Rows(outBytes);
+  if (!out.length) throw new Error('出力記録に行がありません');
+  if (out.some(r => r.length < 4 || !(r[0] || '').trim() || !r[2])) throw new Error('出力記録の形が違います');
+  const cells = [];
+  for (const f of csvFiles) {
+    const text = Encoding.convert(f.bytes, { to: 'UNICODE', from: 'SJIS', type: 'string' });
+    const recs = splitCsvRecords(text).filter(l => l.trim()).map(parseCsvLine);
+    if (!recs.length || recs[0].join(',') !== CLICKPOST_HEADER_TEXT) throw new Error(`クリックポスト用CSV の見出しが違います（${f.name}）`);
+    for (const r of recs.slice(1)) {
+      if (r.length !== CLICKPOST_HEADER.length) throw new Error(`クリックポスト用CSV の列の数が違います（${f.name}）`);
+      cells.push(r);
+    }
+  }
+  if (cells.length !== out.length) throw new Error(`クリックポスト用CSV（${cells.length}行）と出力記録（${out.length}行）の行数が違います`);
+  return out.map((o, i) => {
+    if (clickpostKeyOfCells(cells[i]) !== o[2]) throw new Error(`クリックポスト用CSV と出力記録の${i + 1}行目が合いません`);
+    const storeName = o[1], mall = s2CpMallOfStore(storeName);
+    const idx = mall === 'amazon' ? (stores || []).findIndex(s => s && s.name === storeName) : -1;
+    return { orderId: o[0].trim(), mall, storeIndex: mall === 'amazon' ? (idx >= 0 ? idx : null) : null, storeName,
+             cells: cells[i], key: o[2] };
+  });
+}
+// 06 の cp_csv のファイル名 → 40件で分けたときの番号（分けていなければ 0）
+function s2CpPartOf(name) { const m = /クリックポストCSV_(\d+)\.csv$/.exec(String(name || '')); return m ? +m[1] : 0; }
+// 作業日（無ければ前日）の 06 から、最新の cp_out（ファイル名の日時）と同じ回の cp_csv を読む。
+// 同じ回＝cp_out と同じファイル名の日時（YYYYMMDD_HHMMSS）の cp_csv。同じ内容の cp_csv は保存を省くため（押し直し）、
+// 同じ日時のものが無い・合わないときは、それより古い回の cp_csv を新しい順に、照合キーが合うまで見る。
+// 戻り値 { ok:true, date, workDate, data, names } ／ { ok:true, empty:true } ／ { ok:false, error }（例外を投げない）
+async function s2CpReadDrive(authResult) {
+  if (authResult === 'failed') return { ok: false, error: 'Google にログインしていないため、Drive を読めません' };
+  const store = essStore();
+  const workDate = essWorkStamp().date;
+  const prevDate = essAddDays(workDate, -1);
+  try {
+    for (const date of [workDate, prevDate]) {
+      const list = await store.listInputs(['cp_csv', 'cp_out'], date);
+      if (!list.length) continue;
+      const out = s2PickLatestInput(list, 'cp_out');
+      if (!out) return { ok: false, error: `${date} の 06_クリックポスト にクリックポスト出力記録がありません` };
+      const outBytes = await store.readFile(out.fileId);
+      const outStamp = b2NameStamp(out.name);
+      const groups = new Map();   // 日時 → cp_csv
+      for (const f of list.filter(x => x.kind === 'cp_csv')) {
+        const k = b2NameStamp(f.name);
+        if (!groups.has(k)) groups.set(k, []);
+        groups.get(k).push(f);
+      }
+      if (!groups.size) return { ok: false, error: `${date} の 06_クリックポスト にクリックポスト用CSV がありません` };
+      const stamps = [...groups.keys()].filter(k => k <= outStamp || !outStamp).sort((a, b) => b.localeCompare(a));
+      let lastErr = 'クリックポスト出力記録と同じ回のクリックポスト用CSV がありません';
+      for (const k of stamps) {
+        const files = groups.get(k).slice().sort((a, b) => s2CpPartOf(a.name) - s2CpPartOf(b.name));
+        const csv = [];
+        for (const f of files) csv.push({ name: f.name, bytes: await store.readFile(f.fileId) });
+        try {
+          const rows = s2CpBuildRows(outBytes, csv, loadStores());
+          const names = files.map(f => f.name);
+          return { ok: true, date, workDate, names: [...names, out.name],
+                   data: { shipDate: date, rows, fileNames: names } };
+        } catch (e) { lastErr = e.message; }
+      }
+      return { ok: false, error: `06_クリックポストのファイルが壊れているか合いません（${lastErr}）（${out.name}）` };
+    }
+    return { ok: true, empty: true };
+  } catch (e) {
+    return { ok: false, error: `Drive の 06_クリックポスト を読めません（${e.message}）` };
+  }
+}
+// 読み直す（実行中なら同じ Promise を待つ）。済んだら照合し直して欄を描き直す
+function s2CpRunReload(authResult) {
+  if (s2CpReload.promise) return s2CpReload.promise;
+  s2CpReload.status = 'loading';
+  const p = s2CpReadDrive(authResult).then(re => {
+    if (!s2CpReloadAllowed()) { s2CpReload.status = 'none'; return; }   // 待っている間に STEP 1 を出力した
+    if (!re.ok) Object.assign(s2CpReload, { status: 'error', data: null, error: re.error });
+    else if (re.empty) Object.assign(s2CpReload, { status: 'empty', data: null, error: '' });
+    else Object.assign(s2CpReload, { status: 'ok', data: re.data, error: '', date: re.date, workDate: re.workDate, names: re.names });
+    if (s2CpReload.status === 'ok') s2CpApplyReports();
+    s2RenderCp();
+  }).finally(() => { s2CpReload.promise = null; });
+  s2CpReload.promise = p;
+  return p;
+}
+// STEP 2 を開いた・ファイルを入れたとき：ログイン済み（試験用の差し替えを含む）なら読み直す。ログイン画面は出さない
+// （未ログインなら「出荷通知ファイルを作る」でログインしてから読み直す）
+function s2CpMaybeReload() {
+  if (!s2CpReloadAllowed() || !s2CpReloadAvailable()) return;
+  if (s2CpReload.status !== 'none' || s2CpReload.promise) return;
+  if (!essIsTestStore() && !essTokenValid()) return;
+  s2CpRunReload('ok');
+}
+// 読み直したときの結果欄（青の ℹ）
+function s2CpReloadInfoItem(id) {
+  const r = s2CpReload;
+  const where = r.date === r.workDate ? `作業日 ${r.date} のフォルダ` : `作業日 ${r.workDate} のフォルダに無いため、前日 ${r.date} のフォルダ`;
+  const el = essResultItem('', `ℹ クリックポスト：STEP 1 の出力が画面に無かったため、Drive の 06_クリックポスト（${r.names.join('・')}）から読み直しました`
+    + `（${where}）。出荷日は Drive に残っていないため、フォルダの日付 ${r.date} にしています`);
+  el.id = id;
+  el.style.cssText = 'display:block;margin-top:6px;background:#eff6ff;border:1px solid #93c5fd;color:#1e40af;font-weight:700;';
+  return el;
+}
+// 読み直せなかったときの結果欄（赤）
+function s2CpReloadErrorItem(id) {
+  return s2ReloadErrorItem(id, `⛔ クリックポスト：STEP 1 の出力が画面に無く、Drive の 06_クリックポスト からも読み直せませんでした：${s2CpReload.error}。`
+    + 'クリックポスト分の出荷通知は作っていません');
 }
 
 // 出荷通知ボタンの処理中（03 の保存待ち → 出荷通知ファイルの作成が終わるまで）。ページ限りの変数（保存しない）。
@@ -5763,8 +5912,21 @@ async function s2ConvertRun(auth) {
   essBusyShow('s2-busy', '住所の答え合わせ中（Drive の 02_B2用CSV と照合）…');
   await s2AddrAnswerRun(authResult);
 
+  // ---- クリックポスト：STEP 1 の出力が画面に無ければ、Drive の 06_クリックポストから読み直す（cpreload） ----
+  let cpReloadFailed = false;
+  if (s2CpReloadAllowed() && s2CpReloadAvailable()) {
+    if (s2CpReload.status !== 'ok' && s2CpReload.status !== 'empty') {
+      essBusyShow('s2-busy', 'クリックポスト：Drive の 06_クリックポストから STEP 1 の出力を読み直し中…');
+      await s2CpRunReload(authResult);
+    } else if (s2CpReload.promise) await s2CpReload.promise;
+    if (s2CpReload.status === 'ok') s2Results.appendChild(s2CpReloadInfoItem('s2-cp-reload'));
+    else if (s2CpReload.status === 'error') { cpReloadFailed = true; s2Results.appendChild(s2CpReloadErrorItem('s2-cp-reload-result')); }
+    essBusyShow('s2-busy', '処理中…');
+  }
+
   // ---- クリックポスト：伝票番号の検証（12桁でない・重複が残っていたら何も作らない） ----
-  const cpAll = (s1CpOutput && s1CpOutput.rows) || [];
+  const cpData = s2CpData();
+  const cpAll = (cpData && cpData.rows) || [];
   const cpBad = s2CpBadRows();
   if (cpBad.size) {
     s2CpValidate();
@@ -5864,7 +6026,7 @@ async function s2ConvertRun(auth) {
       `⛔ B2 の発行済データにもある注文（二重発送の疑い）: ${dbl.length}件 — クリックポストの行は出荷通知に出していません`,
       ['注文番号', '店舗', 'クリックポストの伝票番号'], dbl.map(r => [r.orderId, essMallLabel(r.storeName), s2CpDigits(r.tracking)]), 'error');
     const targets = filled.filter(r => !issuedIds.has(r.orderId));
-    const shipDate = s1CpOutput.shipDate;   // 'YYYY-MM-DD'（STEP1 の出荷日）
+    const shipDate = cpData.shipDate;   // 'YYYY-MM-DD'（STEP1 の出荷日。06 から読み直したときは見つけたフォルダの日付）
     // Amazon：店舗ごとに、今回の出荷通知ファイルの末尾へ足す（無ければ同じ命名で作る）
     const byStore = new Map();   // 店舗名 → 行
     // 同じ注文のクリックポストの行（複数個口）は先頭1本だけ入れる（B2 経路の convertToShipmentNotify と同じ。
@@ -5936,7 +6098,7 @@ async function s2ConvertRun(auth) {
   // ---- 楽天市場分：送付先IDはSTEP1の通常購入データから引く ----
   // STEP1 の読み込みが画面に無ければ（ページを読み込み直した等）、Drive の 01_入力 の通常購入データ・発送完了報告用DL から読み直す（reload）。
   // 読み直せなければ楽天分だけ赤のエラーにして作らず、Amazon分の出力は通常どおり続行する。
-  let s2Incomplete = false;   // STEP 1 の情報が無く作れなかったモールがある（作業中の確認を外さない）
+  let s2Incomplete = cpReloadFailed;   // STEP 1 の情報が無く作れなかったモールがある（作業中の確認を外さない。06 を読み直せなかったときも）
   if (allRakuten.length) {
     let rParsed = s1RakutenParsed, rDetailIds = s1RakutenShipDetailIds, rErr = null;
     if (!rParsed) {
