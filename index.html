@@ -1623,7 +1623,8 @@ function amazonStoreDisplayNames(names) {
 // （合計＝全注文数 を必ず保つため。黙って0件にすると申告数が実態と合わなくなる）。
 // 「発行しない」（表示名 送り状なし）・「本日出荷しない」・クリックポスト（郵便ポストへ投函）は小計（申告数）に含めない。
 // 合計（注文数）＝小計＋クリックポスト＋送り状なし＋本日出荷しない＝梱包・発送明細の「合計 N注文」。
-// 戻り値 { amazon, rakuten, all }。各 { nekopos, compact, takkyubin, unknown, clickpost, none, skip, yamato, orders }
+// 戻り値 { amazon, rakuten, all }。各 { nekopos, compact, takkyubin, unknown, clickpost, none, skip, mcf, yamato, orders }
+//   skip … 本日出荷しない（入荷待ちなど）だけ／ mcf … MCF で出荷だけ（mcflabel・2026-12-09 に行を分けた。どちらも個口数を数えない）
 //   yamato … 小計（ヤマト集荷依頼）／ orders … 合計（注文数）／ unknown … takkyubin のうち楽天の不明の件数
 // 個口数（parcels）も同じ区分で持つ（全モール合算で表の「個口数」の列に出す）。ヤマトへは種類ごと（宅急便・
 // 宅急便コンパクト・ネコポス）に個口数で申告する（Kaz 確定 2026-10-29）。「送り状なし」「本日出荷しない」は個口数を数えない。
@@ -1632,16 +1633,17 @@ function amazonStoreDisplayNames(names) {
 // ヤフショ（yahoo）・メルカリ（mercari）・Qoo10（qoo10）は楽天と同じ数え方（確定値 yahooResolvedMethod／mercariResolvedMethod／
 // qoo10ResolvedMethod。不明は宅急便へ寄せて unknown に数える）。戻り値に yahoo・mercari・qoo10 を足す。
 function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
-  const zero = () => ({ nekopos: 0, compact: 0, takkyubin: 0, unknown: 0, clickpost: 0, none: 0, skip: 0, yamato: 0, orders: 0,
+  const zero = () => ({ nekopos: 0, compact: 0, takkyubin: 0, unknown: 0, clickpost: 0, none: 0, skip: 0, mcf: 0, yamato: 0, orders: 0,
     parcels: { nekopos: 0, compact: 0, takkyubin: 0, clickpost: 0, yamato: 0, orders: 0 } });
   const a = zero(), r = zero(), y = zero(), mc = zero(), q = zero();
-  const add = (x, k, n) => { x[k]++; if (k !== 'none' && k !== 'skip') x.parcels[k] += n; };
+  const add = (x, k, n) => { x[k]++; if (k !== 'none' && k !== 'skip' && k !== 'mcf') x.parcels[k] += n; };
   for (const o of ((amazon && amazon.single) || [])) {
     const m = amazonResolvedMethod(o), n = amazonParcelCount(o);
     if (m === AMAZON_COMPACT)         add(a, 'compact', n);
     else if (m === AMAZON_TAKKYUBIN)  add(a, 'takkyubin', n);
     else if (m === AMAZON_NONE)       add(a, 'none', n);
-    else if (shipIsSkipLike(m))       add(a, 'skip', n);   // MCF で出荷も「本日出荷しない（MCF等）」の行に数える
+    else if (m === AMAZON_SKIP)       add(a, 'skip', n);
+    else if (m === SHIP_MCF)          add(a, 'mcf', n);    // mcflabel：MCF で出荷は別の行
     else if (m === AMAZON_CLICKPOST)  add(a, 'clickpost', n);
     else                              add(a, 'nekopos', n);
   }
@@ -1651,7 +1653,8 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === RAKUTEN_COMPACT)   add(r, 'compact', n);
     else if (m === RAKUTEN_TAKKYUBIN) add(r, 'takkyubin', n);
     else if (m === RAKUTEN_NONE)      add(r, 'none', n);
-    else if (shipIsSkipLike(m))       add(r, 'skip', n);
+    else if (m === RAKUTEN_SKIP)      add(r, 'skip', n);
+    else if (m === SHIP_MCF)          add(r, 'mcf', n);
     else if (m === RAKUTEN_CLICKPOST) add(r, 'clickpost', n);
     else { add(r, 'takkyubin', n); r.unknown++; }   // 判定不能は宅急便へ寄せる（合計を全注文数に一致させる）
   }
@@ -1661,7 +1664,8 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === YAHOO_COMPACT)   add(y, 'compact', n);
     else if (m === YAHOO_TAKKYUBIN) add(y, 'takkyubin', n);
     else if (m === YAHOO_NONE)      add(y, 'none', n);
-    else if (shipIsSkipLike(m))     add(y, 'skip', n);
+    else if (m === YAHOO_SKIP)      add(y, 'skip', n);
+    else if (m === SHIP_MCF)        add(y, 'mcf', n);
     else if (m === YAHOO_CLICKPOST) add(y, 'clickpost', n);
     else { add(y, 'takkyubin', n); y.unknown++; }   // 楽天と同じ
   }
@@ -1671,7 +1675,8 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === MERCARI_COMPACT)   add(mc, 'compact', n);
     else if (m === MERCARI_TAKKYUBIN) add(mc, 'takkyubin', n);
     else if (m === MERCARI_NONE)      add(mc, 'none', n);
-    else if (shipIsSkipLike(m))       add(mc, 'skip', n);
+    else if (m === MERCARI_SKIP)      add(mc, 'skip', n);
+    else if (m === SHIP_MCF)          add(mc, 'mcf', n);
     else if (m === MERCARI_CLICKPOST) add(mc, 'clickpost', n);
     else { add(mc, 'takkyubin', n); mc.unknown++; }   // 楽天と同じ
   }
@@ -1681,14 +1686,15 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === QOO10_COMPACT)   add(q, 'compact', n);
     else if (m === QOO10_TAKKYUBIN) add(q, 'takkyubin', n);
     else if (m === QOO10_NONE)      add(q, 'none', n);
-    else if (shipIsSkipLike(m))     add(q, 'skip', n);
+    else if (m === QOO10_SKIP)      add(q, 'skip', n);
+    else if (m === SHIP_MCF)        add(q, 'mcf', n);
     else if (m === QOO10_CLICKPOST) add(q, 'clickpost', n);
     else { add(q, 'takkyubin', n); q.unknown++; }   // 楽天と同じ
   }
   const all = zero();
   for (const x of [a, r, y, mc, q]) {
     x.yamato = x.nekopos + x.compact + x.takkyubin;
-    x.orders = x.yamato + x.clickpost + x.none + x.skip;
+    x.orders = x.yamato + x.clickpost + x.none + x.skip + x.mcf;
     x.parcels.yamato = x.parcels.nekopos + x.parcels.compact + x.parcels.takkyubin;
     x.parcels.orders = x.parcels.yamato + x.parcels.clickpost;
     for (const k of Object.keys(all)) if (k !== 'parcels') all[k] += x[k];
@@ -1798,7 +1804,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   const NO_LABEL_BADGE = `<span class="mp-badge">⚠ 送り状なし</span>`;
   // クリックポスト（B2で送り状を出さず、クリックポストのラベルを貼る）の印。楽天の rakutenShipBadges と同じ文言・見た目。
   const CLICKPOST_BADGE = `<span class="mp-badge">⚠ クリックポスト</span>`;
-  // 本日出荷しない（MCF等。当日は自社から出さない）の印。梱包・発送明細だけに出す（商品別集計には注文ごと載せない）。
+  // 本日出荷しない（入荷待ちなど。当日は自社から出さない）の印。梱包・発送明細だけに出す（商品別集計には注文ごと載せない）。
   // Amazon・楽天で同じ文言・見た目（赤の .mp-badge）。配送方法の表記の代わりに出す。
   const SKIP_BADGE = `<span class="mp-badge">⚠ 本日出荷しない</span>`;
   // MCF で出荷（mcfopt）の印。本日出荷しないと同じ赤の .mp-badge で、文言だけ「MCF」と CONSUMER- 番号（未登録なら「MCF」だけ）
@@ -2339,12 +2345,12 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   // ヤマトへの申告は配送方法の種類ごとに個口数で行う（Kaz 確定 2026-10-29）。実際の数を埋め込む
   const sp = ship.all.parcels;
   const shipNote = `※ヤマトへの集荷依頼は、配送方法の種類ごとに「個口数」の数で申告してください（宅急便 ${sp.takkyubin}口・宅急便コンパクト ${sp.compact}口・ネコポス ${sp.nekopos}口）。`
-    + '／送り状をセラーセントラルで別発行する注文も、その配送方法の区分で数えています。'
+    + '／マケプレ配送（セラーセントラルで発行）の注文も、その配送方法の区分で数えています。'
     + (ship.all.unknown ? `／配送方法を判定できない ${ship.all.unknown}注文は「宅急便」に含めています。` : '');
   // 行：[見出しセル, キー, tr の class]。小計・合計は太字・網掛け（.grand）。
   // 右端の個口数（td.pc）は「送り状なし」「本日出荷しない」の行だけ「—」（送り状を出さないため数えない）
   const shipRow = (label, key, cls, th) => `<tr${cls ? ` class="${cls}"` : ''}>${th ? `<th>${label}</th>` : `<td>${label}</td>`}${
-    shipCols.map(([, x, ld]) => `<td class="n">${ld ? x[key] : '—'}</td>`).join('')}<td class="n pc">${key === 'none' || key === 'skip' ? '—' : sp[key]}</td></tr>`;
+    shipCols.map(([, x, ld]) => `<td class="n">${ld ? x[key] : '—'}</td>`).join('')}<td class="n pc">${key === 'none' || key === 'skip' || key === 'mcf' ? '—' : sp[key]}</td></tr>`;
 
   // 表は帳票冒頭ではなく商品別合計の末尾（最後の mall-end の直後）に出す。
   // 倉庫はピッキングを終えてから集荷を申告するため、作業の順番と並びを一致させる。
@@ -2363,7 +2369,8 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
           ${shipRow('小計（ヤマト集荷依頼）', 'yamato', 'grand', true)}
           ${shipRow('クリックポスト<br>（郵便ポスト投函）', 'clickpost', 'cp-row')}
           ${shipRow('送り状なし<br>（同梱・手渡し）', 'none')}
-          ${shipRow('本日出荷しない<br>（MCF等）', 'skip')}
+          ${shipRow('本日出荷しない<br>（入荷待ちなど）', 'skip')}
+          ${shipRow('MCF で出荷', 'mcf')}
           ${shipRow('合計（注文数）', 'orders', 'grand', true)}
         </tbody>
       </table>
@@ -5169,7 +5176,7 @@ async function s1ConvertRun(auth) {
       loadedStoreNames.push(store.name);
       item.className = 'result-item success';
       // 0件の区分は出さない
-      const parts = [[b2Count, `B2 CSV ${b2Count}件${b2Lines !== b2Count ? `・${b2Lines}行` : ''}`], [mpCount, `別発行 ${mpCount}件`],
+      const parts = [[b2Count, `B2 CSV ${b2Count}件${b2Lines !== b2Count ? `・${b2Lines}行` : ''}`], [mpCount, `マケプレ配送 ${mpCount}件`],
                      [noneCount, `送り状なし ${noneCount}件`], [skipCount, `本日出荷しない ${skipCount}件`], [mcfCount, `MCF で出荷 ${mcfCount}件`],
                      [cpCount, `クリックポスト ${cpCount}件`]]
         .filter(([n]) => n).map(([, t]) => t);
@@ -5626,7 +5633,7 @@ async function s1ConvertRun(auth) {
   if (!b2Gate.rows.length && !cpRecs.length) {
     const el = document.createElement('div');
     el.className = 'result-item error'; el.style.marginTop = '6px';
-    el.textContent = '⚠ B2 CSVに出力する注文がありません（別発行・送り状なし・本日出荷しない・配送方法不明・B2 手入力の注文だけ、または楽天市場・Yahoo!ショッピング・メルカリShops・Qoo10の依頼主が未設定など。上の表示を確認してください）。'
+    el.textContent = '⚠ B2 CSVに出力する注文がありません（マケプレ配送・送り状なし・本日出荷しない・配送方法不明・B2 手入力の注文だけ、または楽天市場・Yahoo!ショッピング・メルカリShops・Qoo10の依頼主が未設定など。上の表示を確認してください）。'
       + 'ピッキングリスト・梱包発送明細は印刷できます';
     s1Results.appendChild(el);
     return;
@@ -6935,13 +6942,13 @@ function renderAmazonShipMethodSection() {
     // 従来の見出しの注意（別発行分はセラーセントラルで発行／いずれもピッキング・梱包の対象）を引き継ぐ
     head.textContent = (separate ? '⚠ ' : '✓ ')
       + `発送方法：ネコポス ${n(AMAZON_NEKOPOS)}／宅急便コンパクト ${n(AMAZON_COMPACT)}／クリックポスト ${n(AMAZON_CLICKPOST)}`
-      + `／宅急便（別発行） ${separate}／送り状なし ${n(AMAZON_NONE)}／本日出荷しない ${n(AMAZON_SKIP)}`
+      + `／マケプレ配送 ${separate}／送り状なし ${n(AMAZON_NONE)}／本日出荷しない ${n(AMAZON_SKIP)}`
       + (n(AMAZON_MCF) ? `／MCF で出荷 ${n(AMAZON_MCF)}` : '')   // mcfopt：あるときだけ（普段の表示は変えない）
       + parcelHeadText(rows.filter(r => !amazonNoParcel(amazonResolvedMethod(r))).map(amazonParcelCount))
       + (switched ? `／判定から変更 ${switched}件` : '')
       + (backorder ? `／出荷予定日が先（入荷待ちの可能性） ${backorder}件` : '')
       + '。いずれもピッキング・梱包の対象には含まれています。'
-      + (separate ? '宅急便（別発行）はB2 CSVに出しません。セラーセントラルで配送ラベルを購入して発行してください' : '');
+      + (separate ? 'マケプレ配送（セラーセントラルで発行）はB2 CSVに出しません。セラーセントラルで配送ラベルを購入して発行してください' : '');
     redo.style.display = s1ShipChoiceStale ? 'block' : 'none';
   };
   refreshHead();
@@ -8743,7 +8750,7 @@ const YAHOO_MCF       = RAKUTEN_MCF;         // 'MCF出荷'（表示名「MCF �
 const YAHOO_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の7択（楽天と同じ並び・同じ表示名）
 const YAHOO_UNKNOWN_OPTION = RAKUTEN_UNKNOWN_OPTION;   // 判定値が不明の注文にだけ先頭に出す「不明（B2から除外）」
 // 配送方法のキー（ShipMethod＝postageN）→ 発送方法の初期値。表示名（ShipMethodName）は設定画面で変えられるため判定に使わない。
-// postage4「宅配便（配送会社はお任せ）」は本日出荷しない（MCF等）を初期値にする（設計 §6 論点2）。上記以外は不明（B2から除外）
+// postage4「宅配便（配送会社はお任せ）」は本日出荷しない（入荷待ちなど）を初期値にする（設計 §6 論点2）。上記以外は不明（B2から除外）
 const YAHOO_SHIP_METHOD_MAP = {
   postage1: YAHOO_TAKKYUBIN,   // 宅急便（ヤマト）
   postage2: YAHOO_COMPACT,     // 宅急便コンパクト（ヤマト）
