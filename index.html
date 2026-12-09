@@ -904,17 +904,92 @@ const AMAZON_SKIP      = '本日出荷しない';
 // クリックポスト（日本郵便）。「発行しない」と同じく判定値にはならず、プルダウンの選択だけで入る。
 // B2 CSVと02から外し、クリックポスト用CSV に出す。STEP2 で伝票番号を受けて出荷通知に載せる。
 const AMAZON_CLICKPOST = 'クリックポスト';
+// MCF で出荷（mcfopt・2026-12-09）。全モール共通の内部の値（楽天・ヤフショ・メルカリ・Qoo10 の *_MCF も同じ値）。
+// 動きは「本日出荷しない」と同じ（B2用CSV・クリックポスト用CSV・照合A・02・出荷通知に入れず、商品別集計からも外す）。
+// 梱包・発送明細には「本日出荷しない」とは別の札「⚠ MCF ＋ CONSUMER- 番号」を付けて載せる。判定値にはならず、
+// プルダウンの選択か、Drive の 07_MCF に CONSUMER- 番号が登録されている注文の初期値（mcfNumberOf）だけで入る。
+const SHIP_MCF = 'MCF出荷';
+const AMAZON_MCF = SHIP_MCF;
+// 当日は自社から出さない方法（本日出荷しない・MCF で出荷）か。B2・クリックポスト・ピッキングから外す判定に使う
+function shipIsSkipLike(m) { return m === AMAZON_SKIP || m === SHIP_MCF; }
+
+// ---- MCF の CONSUMER- 番号の登録（mcfopt・2026-12-09）：データの部分 ----
+// メルカリShops には店舗側のメモ欄が無く、どの注文をどの MCF で出したかが残らない（楽天・ヤフショ・Qoo10 は店舗メモに貼る運用）。
+// 「MCF で出荷」を選んだ注文の行に CONSUMER- 番号の欄を出し（全モール）、Drive の EC出荷記録/<作業日>/07_MCF に追記型で残す。
+// 1回の入力（入れる・直す・消す）＝1ファイル（モール,注文番号,CONSUMER番号,入力時刻 の1行）。既存ファイルは上書き・削除しない。
+// 消したときは CONSUMER番号 が空の行を足す。同じ注文は入力時刻が最新の行が勝つ。
+// mall：'amazon'・'rakuten'・'yahoo'・'mercari'・'qoo10'（照合の items と同じ）。キーは mall＋U+001F＋注文番号
+const MCF_PREFIX = 'CONSUMER-';
+const MCF_MALLS = ['amazon', 'rakuten', 'yahoo', 'mercari', 'qoo10'];
+const MCF_HEADER = ['モール', '注文番号', 'CONSUMER番号', '入力時刻'];
+const mcfReg = new Map();   // key → { no, at }（no が '' ＝消した）
+const mcfKey = (mall, id) => `${mall}\u001f${id}`;
+function mcfNumberOf(mall, id) {
+  if (id == null || id === '') return '';
+  const e = mcfReg.get(mcfKey(mall, String(id)));
+  return e ? e.no : '';
+}
+// 入力 → { ok, value, error }。前後の空白を除く。空＝消す（ok・value ''）。
+// 大文字小文字：先頭の「CONSUMER-」は大文字小文字を問わず受けて大文字にそろえる（後ろはそのまま）。
+// 空白（全角を含む）・カンマ・引用符を含むもの、「CONSUMER-」の後ろが空のものは受けない
+function mcfNormalize(raw) {
+  const s = String(raw == null ? '' : raw).replace(/^[\s　]+|[\s　]+$/g, '');
+  if (!s) return { ok: true, value: '' };
+  if (s.slice(0, MCF_PREFIX.length).toUpperCase() !== MCF_PREFIX) return { ok: false, error: '「CONSUMER-」で始まる番号を入れてください（保存していません）' };
+  const v = MCF_PREFIX + s.slice(MCF_PREFIX.length);
+  if (v.length === MCF_PREFIX.length) return { ok: false, error: '「CONSUMER-」の後ろが空です（保存していません）' };
+  if (/[\s　,"]/.test(v)) return { ok: false, error: '空白・カンマ・引用符は入れられません（保存していません）' };
+  return { ok: true, value: v };
+}
+// 入力時刻（JST）'YYYY-MM-DD HH:MM:SS'。st は essWorkStamp() の戻り値（asof のときも日付はその日）
+function mcfAtOf(st) { return `${st.date} ${st.hms.slice(0, 2)}:${st.hms.slice(2, 4)}:${st.hms.slice(4, 6)}`; }
+// 保存するファイルの中身（UTF-8・CRLF・見出し付き）
+function mcfFileText(mall, id, no, at) {
+  return [MCF_HEADER, [mall, id, no, at]].map(toCsvLine).join('\r\n') + '\r\n';
+}
+// 07_MCF のファイル1本 → [{ mall, orderId, no, at }]。見出し・形の合わない行は読み飛ばす
+function mcfParseFile(bytes) {
+  let text = new TextDecoder('utf-8').decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes));
+  text = text.replace(/^﻿/, '');
+  const out = [];
+  for (const line of text.split(/\r\n|\n|\r/)) {
+    if (!line.trim()) continue;
+    const c = parseCsvLine(line).map(x => String(x == null ? '' : x).trim());
+    if (c.length < 4 || c[0] === MCF_HEADER[0]) continue;
+    const [mall, orderId, no, at] = c;
+    if (!MCF_MALLS.includes(mall) || !orderId || !/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(at)) continue;
+    if (no && !mcfNormalize(no).ok) continue;
+    out.push({ mall, orderId, no, at });
+  }
+  return out;
+}
+// 読んだ行を登録に入れる。入力時刻の順（同じ時刻は渡された順）に入れ、今ある登録より古い行は入れない（同じ注文は最新の行が勝つ）。
+// 戻り値：登録が変わった注文のキーの集合
+function mcfApplyRows(rows) {
+  const changed = new Set();
+  const sorted = rows.map((r, i) => ({ r, i })).sort((a, b) => a.r.at.localeCompare(b.r.at) || a.i - b.i).map(x => x.r);
+  for (const r of sorted) {
+    const k = mcfKey(r.mall, r.orderId);
+    const cur = mcfReg.get(k);
+    if (cur && cur.at > r.at) continue;
+    if (!cur || cur.no !== r.no) changed.add(k);
+    mcfReg.set(k, { no: r.no, at: r.at });
+  }
+  return changed;
+}
 // ネコポス以外の強さ。1注文に複数の判定が混ざったら強い方を採る
 // （宅急便・別発行 ＞ 宅急便コンパクト ＞ ネコポス。1明細でも別発行なら注文ごと別発行）。
 const AMAZON_METHOD_RANK = { [AMAZON_NEKOPOS]: 0, [AMAZON_COMPACT]: 1, [AMAZON_TAKKYUBIN]: 2 };
-// 画面のプルダウンに並べる選択肢（順序＝この配列の順）。
+// 画面のプルダウンに並べる選択肢（順序＝この配列の順。全モールでそろえた表。Kaz 決定 2026-12-09）。
+// Amazon には「宅急便」（B2）の行が無く、「マケプレ配送」の行がある。内部の値は互換のため変えない（変えたのは表示名だけ）。
 const AMAZON_METHOD_OPTIONS = [
   [AMAZON_NEKOPOS,   'ネコポス'],
   [AMAZON_COMPACT,   '宅急便コンパクト'],
+  [AMAZON_TAKKYUBIN, 'マケプレ配送（セラーセントラルで発行）'],
   [AMAZON_CLICKPOST, 'クリックポスト（B2に出さない）'],
-  [AMAZON_TAKKYUBIN, '宅急便（セラーセントラルで発行）'],
+  [AMAZON_MCF,       'MCF で出荷'],
   [AMAZON_NONE,      '送り状なし（同梱・手渡し）'],
-  [AMAZON_SKIP,      '本日出荷しない（MCF等）'],
+  [AMAZON_SKIP,      '本日出荷しない（入荷待ちなど）'],
 ];
 
 function amazonStrongerMethod(a, b) {
@@ -956,7 +1031,7 @@ let amazonShipAutoSeen = new Set();
 const PARCEL_MAX = 10;
 const amazonParcelChoice = new Map();
 // 個口数を選べない発送方法（送り状なし・本日出荷しない。どちらも送り状を出さない）
-function amazonNoParcel(m) { return m === AMAZON_NONE || m === AMAZON_SKIP; }
+function amazonNoParcel(m) { return m === AMAZON_NONE || shipIsSkipLike(m); }
 // 注文の個口数。「送り状なし」「本日出荷しない」は送り状を出さないため数えない（1 を返す。内訳の個口数は「—」）。
 // それらから他の方法に戻したときは、前に選んでいた個口数に戻る（選択は消さない）。
 function amazonParcelCount(o) {
@@ -1055,6 +1130,7 @@ function amazonBackorderDateText(date) {
 function amazonBackorderText(o) { return amazonBackorderDateText(amazonBackorderDate(o)); }
 // 発送方法の初期値（プルダウンを操作していないときの確定値）
 function amazonInitialMethod(o) {
+  if (mcfNumberOf('amazon', o.orderId)) return AMAZON_MCF;   // mcfopt：07_MCF に CONSUMER- 番号が登録済み
   if (amazonBackorderHold(o)) return AMAZON_NONE;
   return o.initialMethod || AMAZON_NEKOPOS;
 }
@@ -1068,6 +1144,7 @@ function amazonB2InvoiceCode(o, nekoposCode) {
   if (m === AMAZON_COMPACT) return Object.keys(SHIP_METHOD_MAP).find(k => SHIP_METHOD_MAP[k] === m) || null;
   if (m === AMAZON_NONE)    return null;   // 発行しない：B2 CSVにも02にも入れない
   if (m === AMAZON_SKIP)    return null;   // 本日出荷しない：B2 CSVにも02にも入れない
+  if (m === AMAZON_MCF)     return null;   // MCF で出荷：本日出荷しないと同じ
   if (m === AMAZON_CLICKPOST) return null; // クリックポスト：B2 CSVにも02にも入れない（クリックポスト用CSVに出す）
   return null;
 }
@@ -1564,7 +1641,7 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     if (m === AMAZON_COMPACT)         add(a, 'compact', n);
     else if (m === AMAZON_TAKKYUBIN)  add(a, 'takkyubin', n);
     else if (m === AMAZON_NONE)       add(a, 'none', n);
-    else if (m === AMAZON_SKIP)       add(a, 'skip', n);
+    else if (shipIsSkipLike(m))       add(a, 'skip', n);   // MCF で出荷も「本日出荷しない（MCF等）」の行に数える
     else if (m === AMAZON_CLICKPOST)  add(a, 'clickpost', n);
     else                              add(a, 'nekopos', n);
   }
@@ -1574,7 +1651,7 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === RAKUTEN_COMPACT)   add(r, 'compact', n);
     else if (m === RAKUTEN_TAKKYUBIN) add(r, 'takkyubin', n);
     else if (m === RAKUTEN_NONE)      add(r, 'none', n);
-    else if (m === RAKUTEN_SKIP)      add(r, 'skip', n);
+    else if (shipIsSkipLike(m))       add(r, 'skip', n);
     else if (m === RAKUTEN_CLICKPOST) add(r, 'clickpost', n);
     else { add(r, 'takkyubin', n); r.unknown++; }   // 判定不能は宅急便へ寄せる（合計を全注文数に一致させる）
   }
@@ -1584,7 +1661,7 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === YAHOO_COMPACT)   add(y, 'compact', n);
     else if (m === YAHOO_TAKKYUBIN) add(y, 'takkyubin', n);
     else if (m === YAHOO_NONE)      add(y, 'none', n);
-    else if (m === YAHOO_SKIP)      add(y, 'skip', n);
+    else if (shipIsSkipLike(m))     add(y, 'skip', n);
     else if (m === YAHOO_CLICKPOST) add(y, 'clickpost', n);
     else { add(y, 'takkyubin', n); y.unknown++; }   // 楽天と同じ
   }
@@ -1594,7 +1671,7 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === MERCARI_COMPACT)   add(mc, 'compact', n);
     else if (m === MERCARI_TAKKYUBIN) add(mc, 'takkyubin', n);
     else if (m === MERCARI_NONE)      add(mc, 'none', n);
-    else if (m === MERCARI_SKIP)      add(mc, 'skip', n);
+    else if (shipIsSkipLike(m))       add(mc, 'skip', n);
     else if (m === MERCARI_CLICKPOST) add(mc, 'clickpost', n);
     else { add(mc, 'takkyubin', n); mc.unknown++; }   // 楽天と同じ
   }
@@ -1604,7 +1681,7 @@ function buildShipMethodSummary(amazon, rakuten, yahoo, mercari, qoo10) {
     else if (m === QOO10_COMPACT)   add(q, 'compact', n);
     else if (m === QOO10_TAKKYUBIN) add(q, 'takkyubin', n);
     else if (m === QOO10_NONE)      add(q, 'none', n);
-    else if (m === QOO10_SKIP)      add(q, 'skip', n);
+    else if (shipIsSkipLike(m))     add(q, 'skip', n);
     else if (m === QOO10_CLICKPOST) add(q, 'clickpost', n);
     else { add(q, 'takkyubin', n); q.unknown++; }   // 楽天と同じ
   }
@@ -1724,6 +1801,9 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   // 本日出荷しない（MCF等。当日は自社から出さない）の印。梱包・発送明細だけに出す（商品別集計には注文ごと載せない）。
   // Amazon・楽天で同じ文言・見た目（赤の .mp-badge）。配送方法の表記の代わりに出す。
   const SKIP_BADGE = `<span class="mp-badge">⚠ 本日出荷しない</span>`;
+  // MCF で出荷（mcfopt）の印。本日出荷しないと同じ赤の .mp-badge で、文言だけ「MCF」と CONSUMER- 番号（未登録なら「MCF」だけ）
+  const mcfBadge = (mall, id) => { const no = mcfNumberOf(mall, id);
+    return `<span class="mp-badge">⚠ MCF${no ? ' ' + esc(no) : ''}</span>`; };
   // 配送方法の表記（Amazon・楽天で同じ見た目。Kaz 確定 2026-10-29）：
   //   ネコポス＝黒枠・白地（.m-tag）／宅急便コンパクト＝黄緑地（.ship-compact）／宅急便＝深緑地・白文字（.ship-takkyubin）
   //   クリックポスト・送り状なし・本日出荷しない＝赤（.mp-badge）。Amazon の宅急便（別発行）は深緑＋赤の「送り状は別発行」の2つ
@@ -1732,9 +1812,11 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   const COMPACT_TAG   = `<span class="ship-tag ship-compact">宅急便コンパクト</span>`;
   const TAKKYUBIN_TAG = `<span class="ship-tag ship-takkyubin">宅急便</span>`;
   // 梱包・発送明細（全注文に出す）
-  const amazonMethodBadge = m =>
+  // id：注文番号（MCF で出荷の札に CONSUMER- 番号を出すため。商品別集計は MCF の注文を載せないので渡さない）
+  const amazonMethodBadge = (m, id) =>
     m === AMAZON_COMPACT ? COMPACT_TAG : m === AMAZON_TAKKYUBIN ? TAKKYUBIN_TAG + MP_BADGE
-      : m === AMAZON_NONE ? NO_LABEL_BADGE : m === AMAZON_SKIP ? SKIP_BADGE : m === AMAZON_CLICKPOST ? CLICKPOST_BADGE : NEKOPOS_TAG;
+      : m === AMAZON_NONE ? NO_LABEL_BADGE : m === AMAZON_SKIP ? SKIP_BADGE : m === AMAZON_MCF ? mcfBadge('amazon', id)
+      : m === AMAZON_CLICKPOST ? CLICKPOST_BADGE : NEKOPOS_TAG;
   // 商品別集計のネコポスは今どおり印なし（大多数がネコポスで、全行に付けると印が意味を失うため）
   const amazonSkuBadge = m => m === AMAZON_NEKOPOS ? '' : amazonMethodBadge(m);
   // 2個口以上の注文の印（梱包・発送明細の注文番号の横）。配送方法の表記・複数商品の札（.multi-tag）と見分けられる二重線の丸札
@@ -1755,11 +1837,12 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   // 商品別集計（ピッキング）の対象。「本日出荷しない」の注文は当日ピッキングしないため除く
   // （梱包・発送明細には載せる＝aOrders／rOrders・行番号 seq は全注文のまま）。
   // 除く注文が無い日は渡されたデータをそのまま使う（帳票の中身は従来と同じ）。
-  const isSkipA = o => amazonResolvedMethod(o) === AMAZON_SKIP;
-  const isSkipR = o => rakutenResolvedMethod(o) === RAKUTEN_SKIP;
-  const isSkipY = o => yahooResolvedMethod(o) === YAHOO_SKIP;
-  const isSkipM = o => mercariResolvedMethod(o) === MERCARI_SKIP;
-  const isSkipQ = o => qoo10ResolvedMethod(o) === QOO10_SKIP;
+  // mcfopt：「MCF で出荷」も同じく除く（件数の一文だけ分けて書く）
+  const isSkipA = o => shipIsSkipLike(amazonResolvedMethod(o));
+  const isSkipR = o => shipIsSkipLike(rakutenResolvedMethod(o));
+  const isSkipY = o => shipIsSkipLike(yahooResolvedMethod(o));
+  const isSkipM = o => shipIsSkipLike(mercariResolvedMethod(o));
+  const isSkipQ = o => shipIsSkipLike(qoo10ResolvedMethod(o));
   const aPickOrders = amazon ? (amazon.single || []).filter(o => !isSkipA(o)) : [];
   const rPickOrders = rakuten ? (rakuten.orders || []).filter(o => !isSkipR(o)) : [];
   const yPickOrders = yahoo ? (yahoo.orders || []).filter(o => !isSkipY(o)) : [];
@@ -1770,6 +1853,13 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   const ySkip = yahoo ? (yahoo.orders || []).length - yPickOrders.length : 0;
   const mSkip = mercari ? (mercari.orders || []).length - mPickOrders.length : 0;
   const qSkip = qoo10 ? (qoo10.orders || []).length - qPickOrders.length : 0;
+  // そのうち「MCF で出荷」の件数（件数の一文を分けるためだけに使う）
+  const mcfCount = (list, resolve) => (list || []).filter(o => resolve(o) === SHIP_MCF).length;
+  const aMcf = amazon ? mcfCount(amazon.single, amazonResolvedMethod) : 0;
+  const rMcf = rakuten ? mcfCount(rakuten.orders, rakutenResolvedMethod) : 0;
+  const yMcf = yahoo ? mcfCount(yahoo.orders, yahooResolvedMethod) : 0;
+  const mMcf = mercari ? mcfCount(mercari.orders, mercariResolvedMethod) : 0;
+  const qMcf = qoo10 ? mcfCount(qoo10.orders, qoo10ResolvedMethod) : 0;
   // 商品別集計の行（単一商品注文のクラスタ）を残った注文で数え直す。並び・G番号は元の total のまま（B2記事欄と同じ値）。
   // その注文にしか無い商品は行ごと出さない。数え方は buildPickingItems／buildRakutenPickingData と同じ
   const pickSums = (orders, keyOf) => {
@@ -1804,9 +1894,11 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     const sums = pickSums(qPickOrders, l => (l.sku || '') + '\u001f' + (l.itemMgmtNo || ''));
     return (qoo10.total || []).filter(t => sums.has(t.clusterKey)).map(t => ({ ...t, ...sums.get(t.clusterKey) }));
   })();
-  // 表の直後に出す一文（赤）。0件なら出さない
-  const skipNote = n => n ? `
-  <p class="skip-note">本日出荷しない ${n}件（ピッキング不要。梱包・発送明細に記載）</p>` : '';
+  // 表の直後に出す一文（赤）。0件なら出さない。n＝除いた注文数（MCF で出荷を含む）・mcf＝そのうち MCF で出荷の件数
+  // （MCF が無い日は従来と同じ文）
+  const skipNote = (n, mcf = 0) => n ? `
+  <p class="skip-note">${[[n - mcf, '本日出荷しない'], [mcf, 'MCF で出荷']].filter(([k]) => k)
+    .map(([k, t]) => `${t} ${k}件`).join('・')}（ピッキング不要。梱包・発送明細に記載）</p>` : '';
 
   // 商品別合計の列幅。colgroup で明示指定し、商品名の幅を確保する。
   // 画像12% ／ G番号11% ／ ピッキング合計13% ／ 出荷個口数（注文数）13% ／ 商品名 残り51%。
@@ -1981,7 +2073,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   // ---- 商品別合計（A4縦・1段） ----
   // 複数商品注文は商品クラスタに含めず1行に集約する（Amazon側の従来仕様）。
   const amazonTotalSection = !amazon ? emptySection('商品別集計', 'Amazon', amazonBandNames, null)
-    : !aPick ? emptySection('商品別集計', 'Amazon', amazonBandNames, 0, skipNote(aSkip)) : (() => {
+    : !aPick ? emptySection('商品別集計', 'Amazon', amazonBandNames, 0, skipNote(aSkip, aMcf)) : (() => {
     const rows = aPickTotal.map(t => {
       const skuTag = (t.sku && t.sku !== t.name) ? ` <span class="sku">(${esc(t.sku)})</span>` : '';
       // バッジは商品名セル内・SKU表記の直後に置く。行末（注文数の後ろ）だと商品名が長いときに
@@ -1996,7 +2088,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     ${TOTAL_COLGROUP}
     ${totalHead('商品名（SKU）')}
     <tbody>${rows}${multiRow}</tbody>
-  </table>${skipNote(aSkip)}
+  </table>${skipNote(aSkip, aMcf)}
   ${mallEnd('Amazon', aPick)}`;
   })();
 
@@ -2031,11 +2123,13 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   // 判定できない配送方法（'（不明）'等）は印を付けない（B2除外の警告で担保済み）。
   // 混在時は並べる（順序固定：コンパクト→クリックポスト→宅急便→発行しない）。件数内訳は持たない。
   const RAKUTEN_BADGE_ORDER = [RAKUTEN_COMPACT, RAKUTEN_CLICKPOST, RAKUTEN_TAKKYUBIN, RAKUTEN_NONE];
-  const rakutenMethodBadge = m =>
+  // mall・id：MCF で出荷の札に CONSUMER- 番号を出すため（楽天・ヤフショ・メルカリ・Qoo10 で共通の関数）
+  const rakutenMethodBadge = (m, mall, id) =>
     m === RAKUTEN_NEKOPOS ? NEKOPOS_TAG : m === RAKUTEN_COMPACT ? COMPACT_TAG : m === RAKUTEN_TAKKYUBIN ? TAKKYUBIN_TAG
-      : m === RAKUTEN_NONE ? NO_LABEL_BADGE : m === RAKUTEN_SKIP ? SKIP_BADGE : m === RAKUTEN_CLICKPOST ? CLICKPOST_BADGE : `<span class="m-tag">${esc(m)}</span>`;
+      : m === RAKUTEN_NONE ? NO_LABEL_BADGE : m === RAKUTEN_SKIP ? SKIP_BADGE : m === SHIP_MCF ? mcfBadge(mall, id)
+      : m === RAKUTEN_CLICKPOST ? CLICKPOST_BADGE : `<span class="m-tag">${esc(m)}</span>`;
   // 配送方法の集合 → 印（楽天・ヤフショ・メルカリ・Qoo10 の行と集約行で共通）
-  const rakutenSetBadges = s => RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(rakutenMethodBadge).join('');
+  const rakutenSetBadges = s => RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(m => rakutenMethodBadge(m)).join('');
   const rakutenShipBadges = (clusterKey) => {
     const s = rakutenSkuMethods.get(clusterKey);
     if (!s) return '';
@@ -2045,7 +2139,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   // 同じSKUの行が複数並ぶため、どちらを取るかを倉庫側が現物で判断する必要がある。
   const RAKUTEN_DUP_BADGE = `<span class="mp-badge">⚠ SKU重複あり</span>`;
   const rakutenTotalSection = !rakuten ? emptySection('商品別集計', '楽天市場', rakutenBandName, null)
-    : !rPick ? emptySection('商品別集計', '楽天市場', rakutenBandName, 0, skipNote(rSkip)) : `
+    : !rPick ? emptySection('商品別集計', '楽天市場', rakutenBandName, 0, skipNote(rSkip, rMcf)) : `
   ${band(mallHead('商品別集計', '楽天市場', rakutenBandName, rPick))}
   <table class="total">
     ${TOTAL_COLGROUP}
@@ -2054,7 +2148,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
       const parcels = rakutenKeyParcels.has(t.clusterKey) ? rakutenKeyParcels.get(t.clusterKey) : t.orderCount;
       return `<tr><td class="thumb-cell">${thumbInner(t.sku)}</td><td class="num">${esc(t.num)}</td><td class="${qtyCellCls(t.totalQty, parcels)}">${esc(t.totalQty)}</td><td class="cnt">${cntInner(parcels, t.orderCount)}</td><td class="name">${rakutenNameCell(t.name, t.skuInfo, t.sku)}${t.dupWarning ? RAKUTEN_DUP_BADGE : ''}${rakutenShipBadges(t.clusterKey)}</td></tr>`;
     }).join('')}${multiGroupRows(seq.rakutenGroups, rakutenSetBadges)}</tbody>
-  </table>${skipNote(rSkip)}
+  </table>${skipNote(rSkip, rMcf)}
   ${mallEnd('楽天市場', rPick)}`;
 
   // ヤフショ：楽天と同じ作り（商品キー＝クラスタキー、印の並び・色、SKU重複の印、複数商品注文の集約行）。
@@ -2070,10 +2164,10 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   const yahooShipBadges = (clusterKey) => {
     const s = yahooSkuMethods.get(clusterKey);
     if (!s) return '';
-    return RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(rakutenMethodBadge).join('');
+    return RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(m => rakutenMethodBadge(m)).join('');
   };
   const yahooTotalSection = !yahoo ? emptySection('商品別集計', 'Yahoo!ショッピング', yahooBandName, null)
-    : !yPick ? emptySection('商品別集計', 'Yahoo!ショッピング', yahooBandName, 0, skipNote(ySkip)) : `
+    : !yPick ? emptySection('商品別集計', 'Yahoo!ショッピング', yahooBandName, 0, skipNote(ySkip, yMcf)) : `
   ${band(mallHead('商品別集計', 'Yahoo!ショッピング', yahooBandName, yPick))}
   <table class="total">
     ${TOTAL_COLGROUP}
@@ -2082,7 +2176,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
       const parcels = yahooKeyParcels.has(t.clusterKey) ? yahooKeyParcels.get(t.clusterKey) : t.orderCount;
       return `<tr><td class="thumb-cell">${thumbInner(t.sku)}</td><td class="num">${esc(t.num)}</td><td class="${qtyCellCls(t.totalQty, parcels)}">${esc(t.totalQty)}</td><td class="cnt">${cntInner(parcels, t.orderCount)}</td><td class="name">${rakutenNameCell(t.name, t.skuInfo, t.sku)}${t.dupWarning ? RAKUTEN_DUP_BADGE : ''}${yahooShipBadges(t.clusterKey)}</td></tr>`;
     }).join('')}${multiGroupRows(seq.yahooGroups, rakutenSetBadges)}</tbody>
-  </table>${skipNote(ySkip)}
+  </table>${skipNote(ySkip, yMcf)}
   ${mallEnd('Yahoo!ショッピング', yPick)}`;
 
   // メルカリ：楽天・ヤフショと同じ作り（商品キー＝クラスタキー（variant_id）、印の並び・色、複数商品注文の集約行）。
@@ -2098,10 +2192,10 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   const mercariShipBadges = (clusterKey) => {
     const s = mercariSkuMethods.get(clusterKey);
     if (!s) return '';
-    return RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(rakutenMethodBadge).join('');
+    return RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(m => rakutenMethodBadge(m)).join('');
   };
   const mercariTotalSection = !mercari ? emptySection('商品別集計', 'メルカリShops', mercariBandName, null)
-    : !mPick ? emptySection('商品別集計', 'メルカリShops', mercariBandName, 0, skipNote(mSkip)) : `
+    : !mPick ? emptySection('商品別集計', 'メルカリShops', mercariBandName, 0, skipNote(mSkip, mMcf)) : `
   ${band(mallHead('商品別集計', 'メルカリShops', mercariBandName, mPick))}
   <table class="total">
     ${TOTAL_COLGROUP}
@@ -2110,7 +2204,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
       const parcels = mercariKeyParcels.has(t.clusterKey) ? mercariKeyParcels.get(t.clusterKey) : t.orderCount;
       return `<tr><td class="thumb-cell">${thumbInner(t.sku)}</td><td class="num">${esc(t.num)}</td><td class="${qtyCellCls(t.totalQty, parcels)}">${esc(t.totalQty)}</td><td class="cnt">${cntInner(parcels, t.orderCount)}</td><td class="name">${rakutenNameCell(t.name, t.skuInfo, t.sku)}${t.dupWarning ? RAKUTEN_DUP_BADGE : ''}${mercariShipBadges(t.clusterKey)}</td></tr>`;
     }).join('')}${multiGroupRows(seq.mercariGroups, rakutenSetBadges)}</tbody>
-  </table>${skipNote(mSkip)}
+  </table>${skipNote(mSkip, mMcf)}
   ${mallEnd('メルカリShops', mPick)}`;
 
   // Qoo10：メルカリと同じ作り（商品キー＝クラスタキー（販売者商品コード、空なら 商品番号:オプションコード）、印の並び・色、複数商品の集約行）。
@@ -2126,10 +2220,10 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   const qoo10ShipBadges = (clusterKey) => {
     const s = qoo10SkuMethods.get(clusterKey);
     if (!s) return '';
-    return RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(rakutenMethodBadge).join('');
+    return RAKUTEN_BADGE_ORDER.filter(m => s.has(m)).map(m => rakutenMethodBadge(m)).join('');
   };
   const qoo10TotalSection = !qoo10 ? emptySection('商品別集計', 'Qoo10', qoo10BandName, null)
-    : !qPick ? emptySection('商品別集計', 'Qoo10', qoo10BandName, 0, skipNote(qSkip)) : `
+    : !qPick ? emptySection('商品別集計', 'Qoo10', qoo10BandName, 0, skipNote(qSkip, qMcf)) : `
   ${band(mallHead('商品別集計', 'Qoo10', qoo10BandName, qPick))}
   <table class="total">
     ${TOTAL_COLGROUP}
@@ -2138,7 +2232,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
       const parcels = qoo10KeyParcels.has(t.clusterKey) ? qoo10KeyParcels.get(t.clusterKey) : t.orderCount;
       return `<tr><td class="thumb-cell">${thumbInner(t.sku)}</td><td class="num">${esc(t.num)}</td><td class="${qtyCellCls(t.totalQty, parcels)}">${esc(t.totalQty)}</td><td class="cnt">${cntInner(parcels, t.orderCount)}</td><td class="name">${rakutenNameCell(t.name, t.skuInfo, t.sku)}${t.dupWarning ? RAKUTEN_DUP_BADGE : ''}${qoo10ShipBadges(t.clusterKey)}</td></tr>`;
     }).join('')}${multiGroupRows(seq.qoo10Groups, rakutenSetBadges)}</tbody>
-  </table>${skipNote(qSkip)}
+  </table>${skipNote(qSkip, qMcf)}
   ${mallEnd('Qoo10', qPick)}`;
 
   // ---- 梱包・発送明細（A4横・2段組み） ----
@@ -2155,7 +2249,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     // 本日出荷しない注文は表記の代わりに赤い札「⚠ 本日出荷しない」。2個口以上の注文は「N個口」の印も出す。
     // ※ G番号は分けない（商品別合計との突合が壊れるため。冒頭の再発防止コメント参照）。
     return `<section class="order">
-      <h2>${detailNo('amazon', o.orderId)}${esc(o.orderId)}${amazonMethodBadge(amazonResolvedMethod(o))}${backorderTag(o)}${parcelTag(amazonParcelCount(o))}${b2ManualTag(o.orderId)}${detailMulti('amazon', o.orderId)}</h2>
+      <h2>${detailNo('amazon', o.orderId)}${esc(o.orderId)}${amazonMethodBadge(amazonResolvedMethod(o), o.orderId)}${backorderTag(o)}${parcelTag(amazonParcelCount(o))}${b2ManualTag(o.orderId)}${detailMulti('amazon', o.orderId)}</h2>
       <table>${detailHead}<tbody>${rows}</tbody></table>
     </section>`;
   }).join('')}</div>
@@ -2172,7 +2266,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     // 選択肢のどれでもない（不明）ときは今までどおり黒枠に生の配送方法。本日出荷しないは赤い札。2個口以上は「N個口」の印も出す。
     const rm = rakutenResolvedMethod(o);
     return `<section class="order">
-      <h2>${detailNo('rakuten', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(rm)}${parcelTag(rakutenParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('rakuten', o.orderNumber)}</h2>
+      <h2>${detailNo('rakuten', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(rm, 'rakuten', o.orderNumber)}${parcelTag(rakutenParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('rakuten', o.orderNumber)}</h2>
       <table>${detailHead}<tbody>${rows}</tbody></table>
     </section>`;
   }).join('')}</div>
@@ -2189,7 +2283,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     const ym = yahooResolvedMethod(o);
     const okihai = o.okihai ? `<span class="okihai-tag">置き配：${esc(o.okihai)}</span>` : '';
     return `<section class="order">
-      <h2>${detailNo('yahoo', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(ym)}${parcelTag(yahooParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('yahoo', o.orderNumber)}${okihai}</h2>
+      <h2>${detailNo('yahoo', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(ym, 'yahoo', o.orderNumber)}${parcelTag(yahooParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('yahoo', o.orderNumber)}${okihai}</h2>
       <table>${detailHead}<tbody>${rows}</tbody></table>
     </section>`;
   }).join('')}</div>
@@ -2205,7 +2299,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     ).join('');
     const mm = mercariResolvedMethod(o);
     return `<section class="order">
-      <h2>${detailNo('mercari', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(mm)}${parcelTag(mercariParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('mercari', o.orderNumber)}</h2>
+      <h2>${detailNo('mercari', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(mm, 'mercari', o.orderNumber)}${parcelTag(mercariParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('mercari', o.orderNumber)}</h2>
       <table>${detailHead}<tbody>${rows}</tbody></table>
     </section>`;
   }).join('')}</div>
@@ -2221,7 +2315,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     ).join('');
     const qm = qoo10ResolvedMethod(o);
     return `<section class="order">
-      <h2>${detailNo('qoo10', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(qm)}${parcelTag(qoo10ParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('qoo10', o.orderNumber)}</h2>
+      <h2>${detailNo('qoo10', o.orderNumber)}${esc(o.orderNumber)}${rakutenMethodBadge(qm, 'qoo10', o.orderNumber)}${parcelTag(qoo10ParcelCount(o))}${b2ManualTag(o.orderNumber)}${detailMulti('qoo10', o.orderNumber)}</h2>
       <div class="q-orders">注文番号：${esc((o.orderNos || []).join(' ／ '))}</div>
       <table>${detailHead}<tbody>${rows}</tbody></table>
     </section>`;
@@ -3353,6 +3447,8 @@ const ESS_KINDS = {
   cp_csv:           { sub: '06_クリックポスト', label: '06', suffix: (s, o) => o.cpPart ? `クリックポストCSV_${o.cpPart}.csv` : 'クリックポストCSV.csv', mime: 'text/csv' },
   cp_out:           { sub: '06_クリックポスト', label: '06', suffix: () => 'クリックポスト出力記録.csv', mime: 'text/csv' },
   cp_trk:           { sub: '06_クリックポスト', label: '06', suffix: (s, o) => o.cpSrc === 'manual' ? CP_TRK_MANUAL_SUFFIX : 'クリックポストレポート.csv', mime: 'text/csv' },
+  // 07：MCF の CONSUMER- 番号の登録（mcfopt）。1回の入力＝1ファイル（追記型。消したときは番号が空の行）
+  mcf_reg:          { sub: '07_MCF',          label: '07', suffix: () => 'MCF番号登録.csv', mime: 'text/csv' },
 };
 // 店舗設定の控え（EC出荷記録/00_ツール設定）。日付フォルダに置かないため ESS_KINDS には加えない（専用の口 settingsList／settingsRead／settingsSave）
 const ESS_SETTINGS_SCHEMA = 1;
@@ -3438,6 +3534,7 @@ function essRequestTokenOnce() {
         essAuth.expiresAt = Date.now() + (Number(resp.expires_in) || 3600) * 1000;
         essRenderDriveStatus();
         essSettingsOnLogin();
+        mcfAfterInputLoad();   // mcfopt：STEP 1 の注文を読み込んでいれば 07_MCF の登録を読む
         finish(resolve);
       } else {
         finish(reject, new Error('ログインできませんでした' + (resp && resp.error ? `（${resp.error}）` : '')));
@@ -3550,6 +3647,19 @@ const EssDriveStore = {
     await this.ready();
     const res = await essApi(`${ESS_DRIVE}/files/${encodeURIComponent(fileId)}?alt=media`);
     return new Uint8Array(await res.arrayBuffer());
+  },
+  // 07_MCF（mcf_reg）の期間内のファイル：[{ fileId, date, name, bytes }]（mcfopt・2026-12-09）
+  async listMcf(fromDate, toDate) {
+    await this.ready();
+    const out = [];
+    const files = await essListFiles([essProp('ess_kind', 'mcf_reg'), 'trashed=false'].join(' and '));
+    for (const f of files) {
+      const date = (f.appProperties || {}).ess_date || '';
+      if (date < fromDate || date > toDate) continue;
+      const res = await essApi(`${ESS_DRIVE}/files/${encodeURIComponent(f.id)}?alt=media`);
+      out.push({ fileId: f.id, date, name: f.name, bytes: new Uint8Array(await res.arrayBuffer()) });
+    }
+    return out;
   },
   // meta: { name, date, mimeType, props, sha256, md5 }。戻り値 { fileId, name, skipped }
   async save(kind, store, bytes, origName, meta) {
@@ -4030,6 +4140,224 @@ function essSaveAndReport(step, kind, store, bytes, origName, opts = {}) {
     return r;
   };
   return run();
+}
+
+// ============================================================
+// MCF の CONSUMER- 番号の登録（mcfopt・2026-12-09）：Drive（07_MCF）と画面の部分。データの部分は SHIP_MCF の下
+// ============================================================
+const MCF_MALL_LABEL = { amazon: 'Amazon', rakuten: '楽天市場', yahoo: 'Yahoo!ショッピング', mercari: 'メルカリShops', qoo10: 'Qoo10' };
+const MCF_SHIP_SELECT = 'select.asm-ship, select.rp-ship, select.yp-ship, select.mcp-ship, select.qcp-ship';
+let mcfRegLoad = null;      // null＝まだ読んでいない／'ok'＝読んだ／{ error }＝読めなかった
+let mcfRegLoading = null;   // 読んでいる途中の Promise（二重に読まない）
+// メルカリの一覧に出している注文（renderMercariResults の data.orders。未読込は null）。未登録の印と STEP 2 の一覧に使う
+let mercariShownOrders = null;
+// 発送方法の選択（注文番号 → 値）の置き場
+function mcfChoiceMap(mall) {
+  return { amazon: amazonShipChoice, rakuten: rakutenShipChoice, yahoo: yahooShipChoice, mercari: mercariShipChoice, qoo10: qoo10ShipChoice }[mall] || null;
+}
+// 07_MCF を読む口があり、ログイン済み（試験用ストアを含む）か。ログイン画面は出さない
+function mcfCanReadNow() {
+  const store = essStore();
+  if (typeof store.listMcf !== 'function') return false;
+  return essIsTestStore() || (!!ESS_OAUTH_CLIENT_ID && essTokenValid());
+}
+// 直近 ESS_WINDOW_DAYS 日（作業日を含む）の 07_MCF を読んで登録に入れる。戻り値 { ok, changed:Set, error, skip }（例外を投げない）。
+// 一度読めたら読み直さない（このページで入れた分は mcfReg に入っている）。読み取りの口が無いストア（試験用）は skip
+async function mcfLoadRegistry() {
+  if (mcfRegLoading) return mcfRegLoading;
+  if (mcfRegLoad === 'ok') return { ok: true, changed: new Set() };
+  const store = essStore();
+  if (typeof store.listMcf !== 'function') return { ok: false, skip: true, changed: new Set() };
+  const p = (async () => {
+    const to = essWorkStamp().date;
+    const from = essAddDays(to, -(ESS_WINDOW_DAYS - 1));
+    try {
+      const files = await store.listMcf(from, to);
+      const rows = [];
+      for (const f of files.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))) rows.push(...mcfParseFile(f.bytes));
+      const changed = mcfApplyRows(rows);
+      mcfRegLoad = 'ok';
+      return { ok: true, changed };
+    } catch (e) {
+      mcfRegLoad = { error: e.message };
+      return { ok: false, error: e.message, changed: new Set() };
+    }
+  })();
+  mcfRegLoading = p;
+  const clear = () => { if (mcfRegLoading === p) mcfRegLoading = null; };
+  p.then(clear, clear);
+  return p;
+}
+// 登録が変わった注文のあるモールの一覧を組み直す（初期値が「MCF で出荷」になる）。inConvert：変換の途中（出力済みの扱いを変えない）
+function mcfRefreshViews(changed, inConvert) {
+  if (!changed || !changed.size) return;
+  const malls = new Set(Array.from(changed, k => k.split('\u001f')[0]));
+  if (malls.has('amazon') && Object.values(s1Buffers).some(Boolean)) renderAmazonShipMethodSection();
+  if (malls.has('rakuten') && s1RakutenParsed) rRefreshView();
+  if (malls.has('yahoo') && s1YahooParsed) yRefreshView();
+  if (malls.has('mercari') && s1MercariParsed) mRefreshView();
+  if (malls.has('qoo10') && s1Qoo10Parsed) qRefreshView();
+  // 出力した後に初期値が変わった＝出力と画面がずれる。発送方法を変えたときと同じく作り直しを促す
+  if (!inConvert && (s1OutputDone || s1ShipChoiceStale)) { s1ShipChoiceStale = true; s1OutputDone = false; rRenderShipRedo(); }
+  mcfRenderMissing();
+  updateS1ConvertLabel();
+}
+// STEP 1 で注文を読み込んだあと（rAfterLoad・s1LoadFile）・ログインしたとき：ログイン済みなら 07_MCF を読み、一覧に反映する
+function mcfAfterInputLoad() {
+  mcfRenderMissing();
+  if (mcfRegLoad === 'ok' || !mcfCanReadNow()) return;
+  mcfLoadRegistry().then(r => { if (r.ok) mcfRefreshViews(r.changed, false); });
+}
+// STEP 1 の変換の途中（ログインの後）：まだ読めていなければ読む。戻り値：結果欄に出す注意（無ければ ''）
+async function mcfBeforeConvert() {
+  if (mcfRegLoad === 'ok') return '';
+  const store = essStore();
+  if (typeof store.listMcf !== 'function') return '';   // 読み取りの口が無い（試験用ストア）＝何もしない
+  if (!essIsTestStore() && !ESS_OAUTH_CLIENT_ID) return '';   // Drive 未設定
+  if (!essIsTestStore() && !essTokenValid()) return '⚠ Google にログインしていないため、MCF の CONSUMER- 番号の登録（07_MCF）を読めませんでした。登録済みの注文も「MCF で出荷」の初期値になっていません';
+  const r = await mcfLoadRegistry();
+  if (!r.ok) return `⚠ MCF の CONSUMER- 番号の登録（07_MCF）を読めませんでした：${r.error}。登録済みの注文も「MCF で出荷」の初期値になっていません`;
+  mcfRefreshViews(r.changed, true);
+  return '';
+}
+// 番号を保存する（追記型：1回の入力＝1ファイル）。保存の結果は STEP 1 の帯（01〜06 と同じ。失敗は再試行できる）
+function mcfSave(mall, id, no) {
+  const st = essWorkStamp();
+  const at = mcfAtOf(st);
+  mcfReg.set(mcfKey(mall, id), { no, at });
+  const bytes = new TextEncoder().encode(mcfFileText(mall, id, no, at));
+  return essSaveAndReport('s1', 'mcf_reg', mall, bytes, `${MCF_MALL_LABEL[mall] || mall} ${id}${no ? '' : '（番号を消した記録）'}`,
+    { stamp: st, key: `mcf_reg:${mall}:${id}`, failText: '⚠ 07_MCF（CONSUMER- 番号）の保存に失敗' });
+}
+// 一覧の行の CONSUMER- 番号の欄（全モール。「MCF で出荷」のときだけ見せる）。メルカリは未登録の印も持つ
+function mcfRowHtml(mall, id, m) {
+  const no = mcfNumberOf(mall, id);
+  const show = m === SHIP_MCF;
+  const miss = mall === 'mercari'
+    ? `<div class="sl-mcf-miss"${show && !no ? '' : ' style="display:none;"'}>⚠ MCF 番号が未登録：${esc(id)}</div>` : '';
+  return `<div class="sl-mcf" data-mall="${esc(mall)}" data-order="${esc(id)}"${show ? '' : ' style="display:none;"'}>`
+    + `<label class="sl-ctrl-item"><span class="sl-ctrl-label">CONSUMER- 番号</span>`
+    + `<input type="text" class="mcf-no" value="${esc(no)}" placeholder="CONSUMER-…" autocomplete="off" spellcheck="false"></label>`
+    + `<span class="mcf-msg"></span>${miss}</div>`;
+}
+// 行の未登録の印（メルカリだけ）を今の選択・登録に合わせる
+function mcfUpdateRowMiss(box) {
+  const miss = box && box.querySelector('.sl-mcf-miss');
+  if (!miss) return;
+  const tb = box.closest('tbody.sl-order');
+  const sel = tb && tb.querySelector(MCF_SHIP_SELECT);
+  miss.style.display = sel && sel.value === SHIP_MCF && !mcfNumberOf(box.dataset.mall, box.dataset.order) ? '' : 'none';
+}
+// 欄の確定（change）：検査 → 登録・保存。CONSUMER- で始まらないものは赤で知らせて保存しない
+function mcfCommitInput(input) {
+  const box = input.closest('.sl-mcf');
+  if (!box) return;
+  const mall = box.dataset.mall, id = box.dataset.order;
+  const msg = box.querySelector('.mcf-msg');
+  const r = mcfNormalize(input.value);
+  if (!r.ok) {
+    input.classList.add('mcf-bad');
+    msg.className = 'mcf-msg bad';
+    msg.textContent = `⛔ ${r.error}`;
+    return;
+  }
+  input.classList.remove('mcf-bad');
+  input.value = r.value;
+  if (r.value === mcfNumberOf(mall, id)) { msg.className = 'mcf-msg'; msg.textContent = ''; mcfUpdateRowMiss(box); return; }
+  // 選択を「MCF で出荷」に固定する（登録の初期値で MCF になっていた注文の番号を消しても、発送方法が勝手に戻らないように）
+  const choice = mcfChoiceMap(mall);
+  if (choice) choice.set(id, SHIP_MCF);
+  mcfSave(mall, id, r.value);
+  msg.className = 'mcf-msg ok';
+  msg.textContent = r.value ? '✓ 登録しました（Drive の 07_MCF に保存。結果は上の帯）' : '✓ 番号を消しました（消した記録を 07_MCF に保存）';
+  mcfUpdateRowMiss(box);
+  mcfRenderMissing();
+}
+// メルカリの「MCF で出荷」で番号が空の注文番号（STEP 1 の一覧に出している注文）
+function mcfMercariMissing(orders) {
+  return (orders || []).filter(o => mercariResolvedMethod(o) === MERCARI_MCF && !mcfNumberOf('mercari', o.orderNumber)).map(o => o.orderNumber);
+}
+// 未登録の印（オレンジ。STEP 1 のメルカリの一覧の上・STEP 1 の結果欄・STEP 2 の結果欄で同じ形）
+function mcfMissingItem(id, ids) {
+  const el = document.createElement('div');
+  el.id = id;
+  el.className = 'result-item mcf-missing';
+  el.style.cssText = 'display:block;margin-top:6px;background:#fff7ed;border:2px solid #f97316;color:#9a3412;font-weight:700;';
+  for (const x of ids) { const d = document.createElement('div'); d.textContent = `⚠ MCF 番号が未登録：${x}`; el.appendChild(d); }
+  const hint = document.createElement('div');
+  hint.style.cssText = 'font-weight:400;margin-top:4px;';
+  hint.textContent = 'メルカリShops には店舗メモが無いため、ここに残さないとどの MCF で出したか分からなくなります。'
+    + 'STEP 1 のメルカリShopsの発送方法の一覧で、CONSUMER- 番号の欄に入れてください';
+  el.appendChild(hint);
+  return el;
+}
+// STEP 1 の未登録の印を描き直す（メルカリの一覧の上 #m-mcf-missing と、変換後の結果欄 #s1-mcf-missing）
+function mcfRenderMissing() {
+  const ids = mcfMercariMissing(mercariShownOrders);
+  const slot = document.getElementById('m-mcf-missing-slot');
+  if (slot) { slot.innerHTML = ''; if (ids.length) slot.appendChild(mcfMissingItem('m-mcf-missing', ids)); }
+  const old = document.getElementById('s1-mcf-missing');
+  if (old) {
+    if (ids.length) old.replaceWith(mcfMissingItem('s1-mcf-missing', ids));
+    else old.remove();
+  }
+}
+// 発送方法の変更・番号の入力は、各モールの一覧の上の1か所で受ける（各モールの change の処理の後に走る）
+document.addEventListener('change', ev => {
+  const t = ev.target;
+  if (!(t instanceof Element)) return;
+  if (t.matches(MCF_SHIP_SELECT)) {
+    const tb = t.closest('tbody.sl-order');
+    const box = tb && tb.querySelector('.sl-mcf');
+    if (box) { box.style.display = t.value === SHIP_MCF ? '' : 'none'; mcfUpdateRowMiss(box); }
+    mcfRenderMissing();
+  } else if (t.matches('input.mcf-no')) {
+    mcfCommitInput(t);
+  }
+});
+// STEP 2：メルカリの MCF で出した注文の一覧（注文番号 → CONSUMER- 番号）と未登録の印。
+// STEP 1 が画面にあればその選択から作る。ページを読み込み直した後（このページで STEP 1 の変換を押していない）は、
+// 07_MCF の登録と 01_入力 のメルカリの注文データ（reloaded：出荷通知のために読み直したもの。無ければここで読む）から作る
+// （このときは番号を登録した注文だけが分かる。選んだだけで番号の無い注文は残っていない）
+async function s2McfRender(authResult, reloaded) {
+  let orders = mercariShownOrders;
+  if (!orders) {
+    if (s1ConvertTried || authResult === 'failed') return;
+    const store = essStore();
+    if (typeof store.listMcf !== 'function') return;
+    if (!essIsTestStore() && !ESS_OAUTH_CLIENT_ID) return;
+    const lr = await mcfLoadRegistry();
+    if (!lr.ok) {
+      s2Results.appendChild(s2ReloadErrorItem('s2-mcf-err', `⚠ MCF の CONSUMER- 番号の登録（07_MCF）を読めませんでした：${lr.error}`));
+      return;
+    }
+    if (!Array.from(mcfReg).some(([k, e]) => k.startsWith('mercari\u001f') && e.no)) return;
+    let parsed = reloaded;
+    if (!parsed) {
+      const re = await s2ReloadS1Input(authResult, 'in_mercari_order', [], 'メルカリShopsの注文データ');
+      if (!re.ok) return;
+      try { parsed = parseMercariFile(mercariDecode(re.files.in_mercari_order.bytes.slice().buffer).text); } catch (_) { return; }
+    }
+    orders = buildMercariPickingData(parsed.orders, essToday()).orders;
+  }
+  const mcf = orders.filter(o => mercariResolvedMethod(o) === MERCARI_MCF);
+  if (!mcf.length) return;
+  const miss = mcfMercariMissing(mcf);
+  if (miss.length) s2Results.appendChild(mcfMissingItem('s2-mcf-missing', miss));
+  const el = essResultItem('', '');
+  el.id = 's2-mcf-list';
+  el.style.cssText = 'display:block;margin-top:6px;background:#eff6ff;border:1px solid #93c5fd;color:#1e3a8a;';
+  const head = document.createElement('div');
+  head.style.fontWeight = '700';
+  head.textContent = `📦 メルカリShops：MCF で出した注文 ${mcf.length}件（セラーセントラルで CONSUMER- 番号から追跡番号を引いて、メルカリShopsに発送通知してください）`;
+  el.appendChild(head);
+  for (const o of mcf) {
+    const d = document.createElement('div');
+    d.className = 'mcf-line';
+    d.textContent = `${o.orderNumber} → ${mcfNumberOf('mercari', o.orderNumber) || '（未登録）'}`;
+    el.appendChild(d);
+  }
+  s2Results.appendChild(el);
 }
 
 // ============================================================
@@ -4641,6 +4969,7 @@ function s1LoadFile(file, key, dz) {
     // 変換ボタンを押す前に確認・修正できるよう、ここで一覧を出す
     renderAmazonShipMethodSection();
     updateS1ConvertLabel();
+    mcfAfterInputLoad();   // mcfopt：ログイン済みなら 07_MCF の登録を読み、初期値に反映する
   };
   reader.readAsArrayBuffer(file);
 }
@@ -4705,7 +5034,7 @@ function s1AmazonOrderCount() {
     try {
       n += parseAmazonTsvGroups(decodeBuffer(buf))
         .filter(g => g.orderId && amazonResolvedMethod(g) !== AMAZON_TAKKYUBIN && amazonResolvedMethod(g) !== AMAZON_NONE
-          && amazonResolvedMethod(g) !== AMAZON_SKIP && amazonResolvedMethod(g) !== AMAZON_CLICKPOST).length;
+          && !shipIsSkipLike(amazonResolvedMethod(g)) && amazonResolvedMethod(g) !== AMAZON_CLICKPOST).length;
     } catch (_) {}
   }
   return n;
@@ -4798,6 +5127,19 @@ async function s1ConvertRun(auth) {
   // Amazonペイン内の前回変換の生成物（ピッキングボタン・画像登録・除外警告）をクリア
   const s1AmazonExtra = document.getElementById('s1-amazon-extra');
   if (s1AmazonExtra) s1AmazonExtra.innerHTML = '';
+  // mcfopt：07_MCF の CONSUMER- 番号の登録をまだ読めていなければここで読む（未ログインならこの押下でログイン済み）。
+  // 読めたら一覧を組み直す（登録のある注文の初期値が「MCF で出荷」になる）。メルカリの未登録の印は結果欄の先頭に出す
+  {
+    const note = await mcfBeforeConvert();
+    if (note) {
+      const el = essResultItem('', note);
+      el.id = 's1-mcf-read';
+      el.style.cssText = 'display:block;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin-bottom:6px;';
+      s1Results.appendChild(el);
+    }
+    const miss = mcfMercariMissing(mercariShownOrders);
+    if (miss.length) s1Results.appendChild(mcfMissingItem('s1-mcf-missing', miss));
+  }
 
   const allRecords = []; let totalCount = 0;   // totalCount＝B2 CSVに出力するAmazon注文数
   const loadedStoreNames = [];   // 統合ピッキング帳票のモール帯に出す店舗名
@@ -4820,17 +5162,19 @@ async function s1ConvertRun(auth) {
       const b2Lines = recs.filter(r => r.b2Row).reduce((a, r) => a + amazonParcelCount(r), 0);
       const noneCount = recs.filter(r => !r.b2Row && amazonResolvedMethod(r) === AMAZON_NONE).length;
       const skipCount = recs.filter(r => !r.b2Row && amazonResolvedMethod(r) === AMAZON_SKIP).length;
+      const mcfCount = recs.filter(r => !r.b2Row && amazonResolvedMethod(r) === AMAZON_MCF).length;   // mcfopt
       const cpCount = recs.filter(r => r.cp).length;
-      const mpCount = recs.length - b2Count - noneCount - skipCount - cpCount;
+      const mpCount = recs.length - b2Count - noneCount - skipCount - mcfCount - cpCount;
       allRecords.push(...recs); totalCount += b2Count;
       loadedStoreNames.push(store.name);
       item.className = 'result-item success';
       // 0件の区分は出さない
       const parts = [[b2Count, `B2 CSV ${b2Count}件${b2Lines !== b2Count ? `・${b2Lines}行` : ''}`], [mpCount, `別発行 ${mpCount}件`],
-                     [noneCount, `送り状なし ${noneCount}件`], [skipCount, `本日出荷しない ${skipCount}件`], [cpCount, `クリックポスト ${cpCount}件`]]
+                     [noneCount, `送り状なし ${noneCount}件`], [skipCount, `本日出荷しない ${skipCount}件`], [mcfCount, `MCF で出荷 ${mcfCount}件`],
+                     [cpCount, `クリックポスト ${cpCount}件`]]
         .filter(([n]) => n).map(([, t]) => t);
       item.textContent = `✓ ${store.name}：${recs.length}件`
-        + ((mpCount || noneCount || skipCount || cpCount || b2Lines !== b2Count) ? `（${parts.join('／')}）` : '');
+        + ((mpCount || noneCount || skipCount || mcfCount || cpCount || b2Lines !== b2Count) ? `（${parts.join('／')}）` : '');
     } catch(e) {
       item.className = 'result-item error';
       item.textContent = `⚠ ${store.name}：${e.message}`;
@@ -4892,9 +5236,11 @@ async function s1ConvertRun(auth) {
       // 送り状なし（内部の値は「発行しない」）・本日出荷しない（プルダウンで選んだもの）は B2 から外す。
       // 配送方法が不明（noCode）とは分けて知らせる
       const isNone = o => rakutenResolvedMethod(o) === RAKUTEN_NONE;
-      const isSkip = o => rakutenResolvedMethod(o) === RAKUTEN_SKIP;
+      // isSkip：B2 から外す判定（本日出荷しない・MCF で出荷）。一覧は skip（本日出荷しない）と mcf（MCF で出荷）に分けて出す（mcfopt）
+      const isSkip = o => shipIsSkipLike(rakutenResolvedMethod(o));
       const none   = rData.orders.filter(o => isNone(o));
-      const skip   = rData.orders.filter(o => isSkip(o));
+      const skip   = rData.orders.filter(o => rakutenResolvedMethod(o) === RAKUTEN_SKIP);
+      const mcf    = rData.orders.filter(o => rakutenResolvedMethod(o) === SHIP_MCF);
       const usable = rData.orders.filter(o => rakutenInvoiceCode(o) !== '' && !isNone(o) && !isSkip(o) && !isCp(o));
       const noCode = rData.orders.filter(o => rakutenInvoiceCode(o) === '' && !isNone(o) && !isSkip(o) && !isCp(o));
       // N個口の注文は同じ行を N 行出す（行は1回だけ組む＝住所の警告も1注文1回）
@@ -4922,9 +5268,13 @@ async function s1ConvertRun(auth) {
         none.map(o => [o.orderNumber,
           (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '')]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-rk-skip',
-        `📦 楽天市場：「本日出荷しない（MCF等）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
+        `📦 楽天市場：「本日出荷しない（入荷待ちなど）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
         ['注文番号', '商品名'],
         skip.map(o => [o.orderNumber,
+          (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '')]), 'warn');
+      renderRakutenWarningSection(s1Results, 's1-rk-mcf',
+        `📦 楽天市場：「MCF で出荷」を選んだためB2・ピッキングから除外（梱包・発送明細には「MCF」の札を付けて載せます）: ${mcf.length}件`,
+        ['注文番号', 'CONSUMER- 番号', '商品名'], mcf.map(o => [o.orderNumber, mcfNumberOf('rakuten', o.orderNumber) || '（未登録）',
           (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '')]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-rk-cp',
         `📮 楽天市場：クリックポストを選んだためB2から除外（クリックポスト用CSVに出力）: ${rakutenCp.length}件`,
@@ -4973,9 +5323,11 @@ async function s1ConvertRun(auth) {
       if (!sender) throw new Error('Yahoo!ショッピングの依頼主設定が未入力です（依頼主設定タブで登録してください）'
         + `／未入力: ${yahooSenderMissingFields().join('・')}`);
       const isNone = o => yahooResolvedMethod(o) === YAHOO_NONE;
-      const isSkip = o => yahooResolvedMethod(o) === YAHOO_SKIP;
+      // isSkip：B2 から外す判定（本日出荷しない・MCF で出荷）。一覧は skip（本日出荷しない）と mcf（MCF で出荷）に分けて出す（mcfopt）
+      const isSkip = o => shipIsSkipLike(yahooResolvedMethod(o));
       const none   = yData.orders.filter(o => isNone(o));
-      const skip   = yData.orders.filter(o => isSkip(o));
+      const skip   = yData.orders.filter(o => yahooResolvedMethod(o) === YAHOO_SKIP);
+      const mcf    = yData.orders.filter(o => yahooResolvedMethod(o) === SHIP_MCF);
       const usable = yData.orders.filter(o => yahooInvoiceCode(o) !== '' && !isNone(o) && !isSkip(o) && !isCpY(o));
       const noCode = yData.orders.filter(o => yahooInvoiceCode(o) === '' && !isNone(o) && !isSkip(o) && !isCpY(o));
       const kijiIssues = [];   // 記事欄に置き配の印が収まらなかった注文
@@ -5006,8 +5358,12 @@ async function s1ConvertRun(auth) {
         `📦 Yahoo!ショッピング：「送り状なし（同梱・手渡し）」を選んだためB2から除外: ${none.length}件`,
         ['注文番号', '商品名'], none.map(o => [o.orderNumber, firstName(o)]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-yh-skip',
-        `📦 Yahoo!ショッピング：「本日出荷しない（MCF等）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
+        `📦 Yahoo!ショッピング：「本日出荷しない（入荷待ちなど）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
         ['注文番号', '商品名'], skip.map(o => [o.orderNumber, firstName(o)]), 'warn');
+      renderRakutenWarningSection(s1Results, 's1-yh-mcf',
+        `📦 Yahoo!ショッピング：「MCF で出荷」を選んだためB2・ピッキングから除外（梱包・発送明細には「MCF」の札を付けて載せます）: ${mcf.length}件`,
+        ['注文番号', 'CONSUMER- 番号', '商品名'], mcf.map(o => [o.orderNumber, mcfNumberOf('yahoo', o.orderNumber) || '（未登録）',
+          (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '')]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-yh-cp',
         `📮 Yahoo!ショッピング：クリックポストを選んだためB2から除外（クリックポスト用CSVに出力）: ${yahooCp.length}件`,
         ['注文番号', '商品名'], yahooCp.map(o => [o.orderNumber, firstName(o)]), 'warn');
@@ -5055,9 +5411,11 @@ async function s1ConvertRun(auth) {
       if (!sender) throw new Error('メルカリShopsの依頼主設定が未入力です（依頼主設定タブで登録してください）'
         + `／未入力: ${mercariSenderMissingFields().join('・')}`);
       const isNone = o => mercariResolvedMethod(o) === MERCARI_NONE;
-      const isSkip = o => mercariResolvedMethod(o) === MERCARI_SKIP;
+      // isSkip：B2 から外す判定（本日出荷しない・MCF で出荷）。一覧は skip（本日出荷しない）と mcf（MCF で出荷）に分けて出す（mcfopt）
+      const isSkip = o => shipIsSkipLike(mercariResolvedMethod(o));
       const none   = mData.orders.filter(o => isNone(o));
-      const skip   = mData.orders.filter(o => isSkip(o));
+      const skip   = mData.orders.filter(o => mercariResolvedMethod(o) === MERCARI_SKIP);
+      const mcf    = mData.orders.filter(o => mercariResolvedMethod(o) === SHIP_MCF);
       const usable = mData.orders.filter(o => mercariInvoiceCode(o) !== '' && !isNone(o) && !isSkip(o) && !isCpM(o) && !o.multiDest);
       const noCode = mData.orders.filter(o => mercariInvoiceCode(o) === '' && !isNone(o) && !isSkip(o) && !isCpM(o) && !o.multiDest);
       mercariB2Rows = usable.flatMap(o => parcelRows(buildMercariB2Row(o, shipDate, sender), mercariParcelCount(o)));
@@ -5088,8 +5446,12 @@ async function s1ConvertRun(auth) {
         `📦 メルカリShops：「送り状なし（同梱・手渡し）」を選んだためB2から除外: ${none.length}件`,
         ['注文番号', '商品名'], none.map(o => [o.orderNumber, firstName(o)]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-mc-skip',
-        `📦 メルカリShops：「本日出荷しない（MCF等）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
+        `📦 メルカリShops：「本日出荷しない（入荷待ちなど）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
         ['注文番号', '商品名'], skip.map(o => [o.orderNumber, firstName(o)]), 'warn');
+      renderRakutenWarningSection(s1Results, 's1-mc-mcf',
+        `📦 メルカリShops：「MCF で出荷」を選んだためB2・ピッキングから除外（梱包・発送明細には「MCF」の札を付けて載せます）: ${mcf.length}件`,
+        ['注文番号', 'CONSUMER- 番号', '商品名'], mcf.map(o => [o.orderNumber, mcfNumberOf('mercari', o.orderNumber) || '（未登録）',
+          (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '')]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-mc-cp',
         `📮 メルカリShops：クリックポストを選んだためB2から除外（クリックポスト用CSVに出力）: ${mercariCp.length}件`,
         ['注文番号', '商品名'], mercariCp.map(o => [o.orderNumber, firstName(o)]), 'warn');
@@ -5132,9 +5494,11 @@ async function s1ConvertRun(auth) {
       if (!sender) throw new Error('Qoo10の依頼主設定が未入力です（依頼主設定タブで登録してください）'
         + `／未入力: ${qoo10SenderMissingFields().join('・')}`);
       const isNone = o => qoo10ResolvedMethod(o) === QOO10_NONE;
-      const isSkip = o => qoo10ResolvedMethod(o) === QOO10_SKIP;
+      // isSkip：B2 から外す判定（本日出荷しない・MCF で出荷）。一覧は skip（本日出荷しない）と mcf（MCF で出荷）に分けて出す（mcfopt）
+      const isSkip = o => shipIsSkipLike(qoo10ResolvedMethod(o));
       const none   = qData.orders.filter(o => isNone(o));
-      const skip   = qData.orders.filter(o => isSkip(o));
+      const skip   = qData.orders.filter(o => qoo10ResolvedMethod(o) === QOO10_SKIP);
+      const mcf    = qData.orders.filter(o => qoo10ResolvedMethod(o) === SHIP_MCF);
       const usable = qData.orders.filter(o => qoo10InvoiceCode(o) !== '' && !isNone(o) && !isSkip(o) && !isCpQ(o) && !manual(o));
       const noCode = qData.orders.filter(o => qoo10InvoiceCode(o) === '' && !isNone(o) && !isSkip(o) && !isCpQ(o) && !manual(o));
       qoo10B2Rows = usable.flatMap(o => parcelRows(buildQoo10B2Row(o, shipDate, sender), qoo10ParcelCount(o)));
@@ -5163,8 +5527,12 @@ async function s1ConvertRun(auth) {
         `📦 Qoo10：「送り状なし（同梱・手渡し）」を選んだためB2から除外: ${none.length}件`,
         ['お客様管理番号', '商品名'], none.map(o => [o.orderNumber, firstName(o)]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-qo-skip',
-        `📦 Qoo10：「本日出荷しない（MCF等）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
+        `📦 Qoo10：「本日出荷しない（入荷待ちなど）」を選んだためB2・ピッキングから除外（梱包・発送明細には載せます）: ${skip.length}件`,
         ['お客様管理番号', '商品名'], skip.map(o => [o.orderNumber, firstName(o)]), 'warn');
+      renderRakutenWarningSection(s1Results, 's1-qo-mcf',
+        `📦 Qoo10：「MCF で出荷」を選んだためB2・ピッキングから除外（梱包・発送明細には「MCF」の札を付けて載せます）: ${mcf.length}件`,
+        ['お客様管理番号', 'CONSUMER- 番号', '商品名'], mcf.map(o => [o.orderNumber, mcfNumberOf('qoo10', o.orderNumber) || '（未登録）',
+          (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '')]), 'warn');
       renderRakutenWarningSection(s1Results, 's1-qo-cp',
         `📮 Qoo10：クリックポストを選んだためB2から除外（クリックポスト用CSVに出力）: ${qoo10Cp.length}件`,
         ['お客様管理番号', '商品名'], qoo10Cp.map(o => [o.orderNumber, firstName(o)]), 'warn');
@@ -5884,6 +6252,7 @@ async function s2AddrAnswerRun(authResult) {
 // 03 が無いと、翌日以降の照合（A）でその日の注文が「出力済み・発行記録なし」になる（2026-10-20 に発生）。
 async function s2ConvertRun(auth) {
   const authResult = await auth;
+  let mcfMercariReloaded = null;   // mcfopt：出荷通知のために 01_入力 から読み直したメルカリの注文データ（STEP 2 の MCF の一覧に使う）
   s2Results.innerHTML = '';
   if (s2IssuedSaves.size) {
     essBusyShow('s2-busy', '03_発行済データを保存中…（出荷通知ファイルは、保存が終わってから作ります）');
@@ -6190,6 +6559,7 @@ async function s2ConvertRun(auth) {
           const buffer = o.bytes.slice().buffer;
           const dec = mercariDecode(buffer);
           mParsed = parseMercariFile(dec.text);
+          mcfMercariReloaded = mParsed;
           mFile = { name: o.name, buffer, text: dec.text, encoding: dec.encoding, bom: dec.bom };
           s2Results.appendChild(s2ReloadInfoItem('s2-mercari-reload', 'メルカリShops', re, [o.name], ''));
         } catch (e) { mFile = null; mParsed = null; mErr = `Drive の 01_入力 の注文データを読めません（${e.message}）（${o.name}）`; }
@@ -6280,6 +6650,9 @@ async function s2ConvertRun(auth) {
     }
   }
 
+  // mcfopt：メルカリの MCF で出した注文の一覧（注文番号 → CONSUMER- 番号）と未登録の印。出力0件の早期returnより前に出す
+  await s2McfRender(authResult, mcfMercariReloaded);
+
   // 除外一覧（0件なら何も描画しない）。出力0件の早期returnより前に必ず表示する
   renderNonAmazonExcludedSection(allExcluded);
 
@@ -6349,8 +6722,8 @@ const shipListSubLine = (skuInfo, sku) => {
   const info = skuInfo ? `<span class="sl-skuinfo">${esc(skuInfo)}</span>　` : '';
   return `<div class="sl-sub">${info}<span class="sl-sku">(${esc(sku)})</span></div>`;
 };
-// it：{ orderId, storeLabel, badges, alerts, lines:[{ sku, num, quantity, name, skuInfo }], shipSelect, parcelSelect, shipExtra, bg }
-//   badges・alerts・shipSelect・parcelSelect・shipExtra は組み立て済みの HTML
+// it：{ orderId, storeLabel, badges, alerts, lines:[{ sku, num, quantity, name, skuInfo }], shipSelect, parcelSelect, shipExtra, mcf, bg }
+//   badges・alerts・shipSelect・parcelSelect・shipExtra・mcf は組み立て済みの HTML（mcf＝CONSUMER- 番号の欄。mcfRowHtml。mcfopt）
 function shipListOrderHtml(it) {
   const lines = it.lines.map(l => `<div class="sl-line">${thumbInner(l.sku)}<span class="sl-num">${esc(l.num)}</span>`
     + `<span class="sl-qty">×${esc(l.quantity)}</span><div class="sl-name">${esc(l.name)}${shipListSubLine(l.skuInfo, l.sku)}</div></div>`).join('');
@@ -6358,7 +6731,7 @@ function shipListOrderHtml(it) {
       <tr class="sl-head"><td><span class="sl-store">${esc(it.storeLabel)}</span><span class="sl-oid">${esc(it.orderId)}</span>${it.badges}</td></tr>
       <tr class="sl-lines"><td>${it.alerts}${lines}</td></tr>
       <tr class="sl-ctrl"><td><div class="sl-ctrl-row"><label class="sl-ctrl-item"><span class="sl-ctrl-label">発送方法</span>${it.shipSelect}</label>`
-    + `<label class="sl-ctrl-item"><span class="sl-ctrl-label">個口数</span>${it.parcelSelect}</label></div>${it.shipExtra}</td></tr>
+    + `<label class="sl-ctrl-item"><span class="sl-ctrl-label">個口数</span>${it.parcelSelect}</label></div>${it.shipExtra}${it.mcf || ''}</td></tr>
     </tbody>`;
 }
 // 一覧の CSS（全モール共通。.ship-list の中だけに効く）
@@ -6387,10 +6760,18 @@ const SHIP_LIST_CSS = `
       table.ship-list .sl-ctrl-item { display:inline-flex; align-items:center; gap:6px; max-width:100%; min-width:0; }
       table.ship-list .sl-ctrl-label { flex:none; color:#555; }
       table.ship-list select { min-width:0; max-width:100%; font-size:13px; padding:3px 6px; }
+      /* MCF で出荷の CONSUMER- 番号の欄（mcfopt） */
+      table.ship-list .sl-mcf { padding-top:6px; }
+      table.ship-list .mcf-no { width:22em; max-width:100%; font-size:13px; padding:3px 6px; font-family:ui-monospace,Menlo,Consolas,monospace; }
+      table.ship-list .mcf-no.mcf-bad { border:2px solid #dc2626; background:#fef2f2; }
+      table.ship-list .mcf-msg { display:block; font-size:12px; font-weight:700; }
+      table.ship-list .mcf-msg.bad { color:#b91c1c; }
+      table.ship-list .mcf-msg.ok { color:#166534; }
+      table.ship-list .sl-mcf-miss { color:#c2410c; font-weight:700; padding:2px 0; }
 `;
 
 // ============================================================
-// 発送方法の確認・変更（Amazonペイン）：読み込んだ全注文の一覧＋注文ごとの発送方法プルダウン（6択）。
+// 発送方法の確認・変更（Amazonペイン）：読み込んだ全注文の一覧＋注文ごとの発送方法プルダウン（7択）。
 // 楽天市場の「発送方法の確認・変更」（rakutenShipChoice）と同じ形にする：
 //   ファイル読み込み時に一覧を出し、注文単位のプルダウンで発送方法を選ぶ。
 //   選択は amazonShipChoice に入り、確定値 amazonResolvedMethod() を通じて
@@ -6398,7 +6779,7 @@ const SHIP_LIST_CSS = `
 // 全注文を出すのは、ネコポス判定（ssa 空欄・ネコポス・列なし）の注文もクリックポスト等に
 // 変えられるようにするため（以前は「ネコポス以外と判定」の注文だけで、B2取込CSVを作ってから
 // 直すと照合Aで「出力済み・発行記録なし」となり、作り直すとB2用CSVが2本になる＝二重発行の危険があった）。
-// 一覧は既定で折りたたみ、件数の内訳の見出し1行だけ常に見せる。確定値が「宅急便（セラーセントラルで発行）」の
+// 一覧は既定で折りたたみ、件数の内訳の見出し1行だけ常に見せる。確定値が「マケプレ配送（セラーセントラルで発行）」（内部の値 宅急便・別発行）の
 // 注文があるときだけ開いた状態で出し、見出しを赤にする（見落とすとB2から落ちたことに気づけないため）。
 // 組み直し（変換・読み込み）では手で開いた／閉じた状態を保つ（amazonShipListOpen）。
 // 折りたたみ中もプルダウンはDOMに置く（試験ハーネスが .asm-ship[data-order] に値を入れるため）。
@@ -6493,7 +6874,7 @@ function renderAmazonShipMethodSection() {
     toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     toggle.textContent = open ? '発送方法の一覧を隠す' : '発送方法の一覧を表示';
   };
-  // 開いて確認が要る注文＝確定値が宅急便（セラーセントラルで発行）、または複数個口の候補（札あり）。
+  // 開いて確認が要る注文＝確定値がマケプレ配送（セラーセントラルで発行）、または複数個口の候補（札あり）。
   // 見出しの赤は今どおり別発行だけ（札は見出しの赤／緑・件数に入れない）
   // backorder：出荷予定日が先の注文（初期値 送り状なし）も開いて見せる（B2 に出ないことに気づけるように）
   // （案B：翌日の注文は普通の注文のため開く理由にしない。印は出す）
@@ -6525,6 +6906,7 @@ function renderAmazonShipMethodSection() {
     parcelSelect: `<select class="asm-parcel" data-order="${esc(r.orderId)}"${amazonNoParcel(amazonResolvedMethod(r)) ? ' disabled' : ''}>${
       parcelOptionsHtml(amazonNoParcel(amazonResolvedMethod(r)) ? 1 : (amazonParcelChoice.get(r.orderId) || 1))}</select>`,
     shipExtra: '',
+    mcf: mcfRowHtml('amazon', r.orderId, amazonResolvedMethod(r)),
     bg: rowBg(r),
   })).join('');
 
@@ -6554,6 +6936,7 @@ function renderAmazonShipMethodSection() {
     head.textContent = (separate ? '⚠ ' : '✓ ')
       + `発送方法：ネコポス ${n(AMAZON_NEKOPOS)}／宅急便コンパクト ${n(AMAZON_COMPACT)}／クリックポスト ${n(AMAZON_CLICKPOST)}`
       + `／宅急便（別発行） ${separate}／送り状なし ${n(AMAZON_NONE)}／本日出荷しない ${n(AMAZON_SKIP)}`
+      + (n(AMAZON_MCF) ? `／MCF で出荷 ${n(AMAZON_MCF)}` : '')   // mcfopt：あるときだけ（普段の表示は変えない）
       + parcelHeadText(rows.filter(r => !amazonNoParcel(amazonResolvedMethod(r))).map(amazonParcelCount))
       + (switched ? `／判定から変更 ${switched}件` : '')
       + (backorder ? `／出荷予定日が先（入荷待ちの可能性） ${backorder}件` : '')
@@ -6824,17 +7207,20 @@ const RAKUTEN_NONE      = '発行しない';
 const RAKUTEN_SKIP      = '本日出荷しない';
 // クリックポスト（日本郵便）。プルダウンで選ぶ。B2 CSVから外し、クリックポスト用CSV に出す。
 const RAKUTEN_CLICKPOST = 'クリックポスト';
-// 画面のプルダウンに並べる選択肢（順序＝この配列の順。Amazon の AMAZON_METHOD_OPTIONS と同じ並び）。
-// メール便・宅配便・不明のどの注文にも同じ6択を出す（B2取込CSVを作る前に全注文の発送方法を選べるようにするため。
+// MCF で出荷（mcfopt）。Amazon の AMAZON_MCF と同じ値・同じ扱い
+const RAKUTEN_MCF       = SHIP_MCF;
+// 画面のプルダウンに並べる選択肢（順序＝この配列の順。Amazon の AMAZON_METHOD_OPTIONS と同じ並び。全モールでそろえた表 Kaz 決定 2026-12-09）。
+// メール便・宅配便・不明のどの注文にも同じ7択を出す（B2取込CSVを作る前に全注文の発送方法を選べるようにするため。
 // 作ってから直すと照合Aで「出力済み・発行記録なし」となり、作り直すとB2用CSVが2本になる＝二重発行の危険）。
-// 楽天の「宅急便」はB2で発行する（送り状種類 0）。Amazon の「宅急便（セラーセントラルで発行）」とは扱いが違う。
+// 楽天の「宅急便」はB2で発行する（送り状種類 0）。Amazon の「マケプレ配送（セラーセントラルで発行）」とは扱いが違う。
 const RAKUTEN_METHOD_OPTIONS = [
   [RAKUTEN_NEKOPOS,   'ネコポス'],
   [RAKUTEN_COMPACT,   '宅急便コンパクト'],
-  [RAKUTEN_CLICKPOST, 'クリックポスト（B2に出さない）'],
   [RAKUTEN_TAKKYUBIN, '宅急便'],
+  [RAKUTEN_CLICKPOST, 'クリックポスト（B2に出さない）'],
+  [RAKUTEN_MCF,       'MCF で出荷'],
   [RAKUTEN_NONE,      '送り状なし（同梱・手渡し）'],
-  [RAKUTEN_SKIP,      '本日出荷しない（MCF等）'],
+  [RAKUTEN_SKIP,      '本日出荷しない（入荷待ちなど）'],
 ];
 // 配送方法が不明（メール便でも宅配便でもない）の注文にだけ先頭に出す選択肢。value は空＝選択なし
 // （rakutenShipChoice に入れない）。確定値は従来どおり生の配送方法のままで、B2から除外・赤表示になる。
@@ -7226,7 +7612,7 @@ const rakutenShipChoice = new Map();
 // 個口数（注文番号 → 2〜PARCEL_MAX）。rakutenShipChoice と同じ扱いで保持する（依頼主設定の保存では消さない）。
 const rakutenParcelChoice = new Map();
 // 個口数を選べない配送方法（送り状なし・本日出荷しない）。Amazon の amazonNoParcel と同じ
-function rakutenNoParcel(m) { return m === RAKUTEN_NONE || m === RAKUTEN_SKIP; }
+function rakutenNoParcel(m) { return m === RAKUTEN_NONE || shipIsSkipLike(m); }
 // 注文の個口数。「送り状なし」「本日出荷しない」は数えない（1 を返す）。Amazon の amazonParcelCount と同じ作り
 function rakutenParcelCount(o) {
   if (!o || rakutenNoParcel(rakutenResolvedMethod(o))) return 1;
@@ -7241,6 +7627,7 @@ let rakutenShipAutoSeen = new Set();
 // 配送方法の判定値（プルダウンを触る前の値）。メール便→ネコポス／宅配便→宅急便コンパクト。
 // 不明は生の配送方法（空なら '（不明）'）を返す＝従来どおり rakutenInvoiceCode が '' になりB2から除外される。
 function rakutenInitialMethod(o) {
+  if (mcfNumberOf('rakuten', o.orderNumber)) return RAKUTEN_MCF;   // mcfopt：07_MCF に CONSUMER- 番号が登録済み
   if (o.shipType === 'ネコポス') return RAKUTEN_NEKOPOS;
   if (o.shipType === '宅配便')   return RAKUTEN_COMPACT;
   return o.shipMethodRaw || '（不明）';
@@ -7253,17 +7640,17 @@ function rakutenResolvedMethod(o) {
   return rakutenShipChoice.get(o.orderNumber) || rakutenInitialMethod(o);
 }
 
-// 確定値が「不明」＝6択のどれでもない（B2から除外・赤表示になる注文）。
+// 確定値が「不明」＝7択のどれでもない（B2から除外・赤表示になる注文）。
 // s1ConvertRun の noCode（送り状種類コードが無く、発行しない・本日出荷しない・クリックポストでもない）と同じ集合。
 function rakutenIsUnknownMethod(o) {
   return !rakutenIsMethodOption(rakutenResolvedMethod(o));
 }
-// 6択のどれかの値か
+// 7択のどれかの値か
 function rakutenIsMethodOption(m) {
   return RAKUTEN_METHOD_OPTIONS.some(([v]) => v === m);
 }
 // 判定値が不明＝「不明（B2から除外）」の選択肢を付ける注文。メール便でも宅配便でもなくても、
-// 生の配送方法が6択の文字列そのもの（例「宅急便」）なら不明にしない（確定値はその文字列で、
+// 生の配送方法が7択の文字列そのもの（例「宅急便」）なら不明にしない（確定値はその文字列で、
 // 旧版どおり rakutenInvoiceCode が送り状種類を返しB2に出る。2026-10-28 レビュー指摘）。
 function rakutenHasUnknownOption(o) {
   return !rakutenIsMethodOption(rakutenInitialMethod(o));
@@ -7883,8 +8270,8 @@ function renderRakutenResults(parsed) {
     : rakutenIsUnknownMethod(o) ? '#fef2f2'
     : (rakutenResolvedMethod(o) !== RAKUTEN_NEKOPOS || rakutenNekoposDateConflict(o)) ? '#fffbeb' : '';
   const DT_WARN = '⚠ 日時指定があります。ネコポスは日時指定に対応していません';
-  // 全注文にプルダウンを付ける（メール便・宅配便・不明とも同じ6択。判定値が不明の注文だけ先頭に「不明（B2から除外）」）。
-  // 選択中の値は確定値（rakutenResolvedMethod）。6択のどれでもない＝不明のときは先頭の「不明」を選んだ状態にする。
+  // 全注文にプルダウンを付ける（メール便・宅配便・不明とも同じ7択。判定値が不明の注文だけ先頭に「不明（B2から除外）」）。
+  // 選択中の値は確定値（rakutenResolvedMethod）。7択のどれでもない＝不明のときは先頭の「不明」を選んだ状態にする。
   const orderRows = displayOrders.map(o => {
     const cur = rakutenResolvedMethod(o);
     const unknownOpt = rakutenHasUnknownOption(o);
@@ -7921,6 +8308,7 @@ function renderRakutenResults(parsed) {
       alerts: alertLine + dtWarn,
       lines: o.lines,
       shipSelect, parcelSelect, shipExtra,
+      mcf: mcfRowHtml('rakuten', o.orderNumber, rakutenResolvedMethod(o)),
       bg: rowBg(o),
     });
   }).join('');
@@ -7958,6 +8346,7 @@ function renderRakutenResults(parsed) {
     shipHead.textContent = (unknown ? '⚠ ' : '✓ ')
       + `発送方法：ネコポス ${n(RAKUTEN_NEKOPOS)}／宅急便コンパクト ${n(RAKUTEN_COMPACT)}／クリックポスト ${n(RAKUTEN_CLICKPOST)}`
       + `／宅急便 ${n(RAKUTEN_TAKKYUBIN)}／送り状なし ${n(RAKUTEN_NONE)}／本日出荷しない ${n(RAKUTEN_SKIP)}`
+      + (n(RAKUTEN_MCF) ? `／MCF で出荷 ${n(RAKUTEN_MCF)}` : '')   // mcfopt：あるときだけ
       + (unknown ? `／不明 ${unknown}` : '')
       + parcelHeadText(data.orders.filter(o => !rakutenNoParcel(rakutenResolvedMethod(o))).map(rakutenParcelCount))
       + (switched ? `／判定から変更 ${switched}件` : '')
@@ -8095,6 +8484,7 @@ function rAfterLoad() {
   essSessionCpFileIds.clear();
   s1CpOutput = null;   // クリックポスト用CSVの出力もこの入力限り
   updateS1ConvertLabel();
+  mcfAfterInputLoad();   // mcfopt：ログイン済みなら 07_MCF の登録を読み、初期値に反映する
 }
 
 function rLoadFile(file) {
@@ -8349,7 +8739,8 @@ const YAHOO_TAKKYUBIN = RAKUTEN_TAKKYUBIN;   // '宅急便'（B2で発行する�
 const YAHOO_NONE      = RAKUTEN_NONE;        // '発行しない'（表示名「送り状なし（同梱・手渡し）」）
 const YAHOO_SKIP      = RAKUTEN_SKIP;        // '本日出荷しない'
 const YAHOO_CLICKPOST = RAKUTEN_CLICKPOST;   // 'クリックポスト'
-const YAHOO_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の6択（楽天と同じ並び・同じ表示名）
+const YAHOO_MCF       = RAKUTEN_MCF;         // 'MCF出荷'（表示名「MCF で出荷」）
+const YAHOO_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の7択（楽天と同じ並び・同じ表示名）
 const YAHOO_UNKNOWN_OPTION = RAKUTEN_UNKNOWN_OPTION;   // 判定値が不明の注文にだけ先頭に出す「不明（B2から除外）」
 // 配送方法のキー（ShipMethod＝postageN）→ 発送方法の初期値。表示名（ShipMethodName）は設定画面で変えられるため判定に使わない。
 // postage4「宅配便（配送会社はお任せ）」は本日出荷しない（MCF等）を初期値にする（設計 §6 論点2）。上記以外は不明（B2から除外）
@@ -8541,17 +8932,20 @@ function buildYahooPickingData(groups, today) {
   return d;
 }
 
-// 発送方法の選択（注文番号 → 6択の値）と個口数（注文番号 → 2〜PARCEL_MAX）。楽天と同じ扱い（依頼主設定の保存では消さない）
+// 発送方法の選択（注文番号 → 7択の値）と個口数（注文番号 → 2〜PARCEL_MAX）。楽天と同じ扱い（依頼主設定の保存では消さない）
 const yahooShipChoice = new Map();
 const yahooParcelChoice = new Map();
 let yahooShipListOpen = null;          // 一覧の開閉（null＝初回の自動判定）
 let yahooShipAutoSeen = new Set();     // 前回の描画で「開いて確認が要る」だった注文番号
-function yahooNoParcel(m) { return m === YAHOO_NONE || m === YAHOO_SKIP; }
+function yahooNoParcel(m) { return m === YAHOO_NONE || shipIsSkipLike(m); }
 function yahooParcelCount(o) {
   if (!o || yahooNoParcel(yahooResolvedMethod(o))) return 1;
   return yahooParcelChoice.get(o.orderNumber) || 1;
 }
-function yahooInitialMethod(o) { return o.initialMethod || o.shipMethodRaw || '（不明）'; }
+function yahooInitialMethod(o) {
+  if (mcfNumberOf('yahoo', o.orderNumber)) return YAHOO_MCF;   // mcfopt：07_MCF に CONSUMER- 番号が登録済み
+  return o.initialMethod || o.shipMethodRaw || '（不明）';
+}
 function yahooResolvedMethod(o) { return yahooShipChoice.get(o.orderNumber) || yahooInitialMethod(o); }
 function yahooIsMethodOption(m) { return YAHOO_METHOD_OPTIONS.some(([v]) => v === m); }
 function yahooIsUnknownMethod(o) { return !yahooIsMethodOption(yahooResolvedMethod(o)); }
@@ -8743,6 +9137,7 @@ function renderYahooResults(parsed) {
       alerts: alertLine + dtWarn,
       lines: o.lines,
       shipSelect, parcelSelect, shipExtra,
+      mcf: mcfRowHtml('yahoo', o.orderNumber, yahooResolvedMethod(o)),
       bg: rowBg(o),
     });
   }).join('');
@@ -8778,6 +9173,7 @@ function renderYahooResults(parsed) {
     shipHead.textContent = (unknown ? '⚠ ' : '✓ ')
       + `発送方法：ネコポス ${n(YAHOO_NEKOPOS)}／宅急便コンパクト ${n(YAHOO_COMPACT)}／クリックポスト ${n(YAHOO_CLICKPOST)}`
       + `／宅急便 ${n(YAHOO_TAKKYUBIN)}／送り状なし ${n(YAHOO_NONE)}／本日出荷しない ${n(YAHOO_SKIP)}`
+      + (n(YAHOO_MCF) ? `／MCF で出荷 ${n(YAHOO_MCF)}` : '')   // mcfopt：あるときだけ
       + (unknown ? `／不明 ${unknown}` : '')
       + parcelHeadText(data.orders.filter(o => !yahooNoParcel(yahooResolvedMethod(o))).map(yahooParcelCount))
       + (switched ? `／判定から変更 ${switched}件` : '')
@@ -9040,7 +9436,8 @@ const MERCARI_TAKKYUBIN = RAKUTEN_TAKKYUBIN;   // '宅急便'（B2で発行す�
 const MERCARI_NONE      = RAKUTEN_NONE;        // '発行しない'（表示名「送り状なし（同梱・手渡し）」）
 const MERCARI_SKIP      = RAKUTEN_SKIP;        // '本日出荷しない'
 const MERCARI_CLICKPOST = RAKUTEN_CLICKPOST;   // 'クリックポスト'
-const MERCARI_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の6択（楽天と同じ並び・同じ表示名）
+const MERCARI_MCF       = RAKUTEN_MCF;         // 'MCF出荷'（表示名「MCF で出荷」）
+const MERCARI_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の7択（楽天と同じ並び・同じ表示名）
 const MERCARI_UNKNOWN_OPTION = RAKUTEN_UNKNOWN_OPTION;   // 判定値が不明の注文にだけ先頭に出す（メルカリは初期値が常にネコポスのため通常は出ない）
 const MERCARI_INITIAL_METHOD = MERCARI_NEKOPOS;          // 発送方法の初期値（全件）
 // 出荷対象のホワイトリスト（値は1か所にまとめる）。知らない値は除外側に倒し、警告に値をそのまま出す。
@@ -9246,17 +9643,20 @@ function buildMercariPickingData(groups, today) {
   return d;
 }
 
-// 発送方法の選択（注文番号 → 6択の値）と個口数（注文番号 → 2〜PARCEL_MAX）。楽天・ヤフショと同じ扱い（依頼主設定の保存では消さない）
+// 発送方法の選択（注文番号 → 7択の値）と個口数（注文番号 → 2〜PARCEL_MAX）。楽天・ヤフショと同じ扱い（依頼主設定の保存では消さない）
 const mercariShipChoice = new Map();
 const mercariParcelChoice = new Map();
 let mercariShipListOpen = null;          // 一覧の開閉（null＝初回の自動判定）
 let mercariShipAutoSeen = new Set();     // 前回の描画で「開いて確認が要る」だった注文番号
-function mercariNoParcel(m) { return m === MERCARI_NONE || m === MERCARI_SKIP; }
+function mercariNoParcel(m) { return m === MERCARI_NONE || shipIsSkipLike(m); }
 function mercariParcelCount(o) {
   if (!o || mercariNoParcel(mercariResolvedMethod(o))) return 1;
   return mercariParcelChoice.get(o.orderNumber) || 1;
 }
-function mercariInitialMethod(o) { return o.initialMethod || MERCARI_INITIAL_METHOD; }
+function mercariInitialMethod(o) {
+  if (mcfNumberOf('mercari', o.orderNumber)) return MERCARI_MCF;   // mcfopt：07_MCF に CONSUMER- 番号が登録済み
+  return o.initialMethod || MERCARI_INITIAL_METHOD;
+}
 function mercariResolvedMethod(o) { return mercariShipChoice.get(o.orderNumber) || mercariInitialMethod(o); }
 function mercariIsMethodOption(m) { return MERCARI_METHOD_OPTIONS.some(([v]) => v === m); }
 function mercariIsUnknownMethod(o) { return !mercariIsMethodOption(mercariResolvedMethod(o)); }
@@ -9322,6 +9722,7 @@ function renderMercariResults(parsed) {
   for (const id of Array.from(mercariShipAutoSeen)) if (!ids.has(id)) mercariShipAutoSeen.delete(id);
 
   const data = buildMercariPickingData(parsed.orders, essToday());
+  mercariShownOrders = data.orders;   // mcfopt：未登録の印・STEP 2 の一覧に使う
   const lineCount = parsed.orders.reduce((a, o) => a + o.lines.length, 0);
   const firstName = o => (o.lines[0] ? o.lines[0].name : '') + (o.lines.length > 1 ? ` 他${o.lines.length - 1}点` : '');
   const okItem = document.createElement('div');
@@ -9423,6 +9824,7 @@ function renderMercariResults(parsed) {
       alerts: alertLine + multiDestLine + dtWarn,
       lines: o.lines,
       shipSelect, parcelSelect, shipExtra,
+      mcf: mcfRowHtml('mercari', o.orderNumber, mercariResolvedMethod(o)),
       bg: rowBg(o),
     });
   }).join('');
@@ -9438,6 +9840,7 @@ function renderMercariResults(parsed) {
     </style>
     <h3>📋 発送方法の確認・変更（注文別明細）</h3>
     <div id="m-ship-head" class="result-item"></div>
+    <div id="m-mcf-missing-slot"></div>
     <div id="m-ship-dtwarn" class="result-item" style="display:none;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin-top:6px;"></div>
     <button type="button" id="m-ship-toggle" class="btn-aux" style="margin-top:6px;"></button>
     <div id="m-ship-redo" class="result-item" style="display:none;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin:8px 0;">⚠ 出力後に配送方法・個口数を変更しました。B2取込CSVを作り直してください</div>
@@ -9456,6 +9859,7 @@ function renderMercariResults(parsed) {
     shipHead.textContent = (unknown ? '⚠ ' : '✓ ')
       + `発送方法：ネコポス ${n(MERCARI_NEKOPOS)}／宅急便コンパクト ${n(MERCARI_COMPACT)}／クリックポスト ${n(MERCARI_CLICKPOST)}`
       + `／宅急便 ${n(MERCARI_TAKKYUBIN)}／送り状なし ${n(MERCARI_NONE)}／本日出荷しない ${n(MERCARI_SKIP)}`
+      + (n(MERCARI_MCF) ? `／MCF で出荷 ${n(MERCARI_MCF)}` : '')   // mcfopt：あるときだけ
       + (unknown ? `／不明 ${unknown}` : '')
       + parcelHeadText(data.orders.filter(o => !mercariNoParcel(mercariResolvedMethod(o))).map(mercariParcelCount))
       + (switched ? `／判定から変更 ${switched}件` : '')
@@ -9556,7 +9960,8 @@ function mRefreshView(error) {
   if (oldBtn) oldBtn.remove();
   mRenderFileState();
   if (s1MercariParsed) renderMercariResults(s1MercariParsed);
-  else { mercariShipChoice.clear(); mercariParcelChoice.clear(); }
+  else { mercariShipChoice.clear(); mercariParcelChoice.clear(); mercariShownOrders = null; }
+  mcfRenderMissing();
   if (error) mShowError(error);
 }
 function mLoadFile(file) {
@@ -9752,7 +10157,8 @@ const QOO10_TAKKYUBIN = RAKUTEN_TAKKYUBIN;   // '宅急便'（B2で発行する�
 const QOO10_NONE      = RAKUTEN_NONE;        // '発行しない'（表示名「送り状なし（同梱・手渡し）」）
 const QOO10_SKIP      = RAKUTEN_SKIP;        // '本日出荷しない'
 const QOO10_CLICKPOST = RAKUTEN_CLICKPOST;   // 'クリックポスト'
-const QOO10_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の6択（楽天と同じ並び・同じ表示名）
+const QOO10_MCF       = RAKUTEN_MCF;         // 'MCF出荷'（表示名「MCF で出荷」）
+const QOO10_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の7択（楽天と同じ並び・同じ表示名）
 const QOO10_UNKNOWN_OPTION = RAKUTEN_UNKNOWN_OPTION;   // 判定値が不明のカートにだけ先頭に出す（Qoo10 は初期値が常にネコポスのため通常は出ない）
 const QOO10_INITIAL_METHOD = QOO10_NEKOPOS;            // 発送方法の初期値（全件）
 // 出荷対象のホワイトリスト（値は1か所にまとめる）。知らない値は除外側に倒し、警告に値をそのまま出す。
@@ -9951,17 +10357,20 @@ function buildQoo10PickingData(groups, today) {
   return d;
 }
 
-// 発送方法の選択（お客様管理番号 → 6択の値）と個口数（→ 2〜PARCEL_MAX）。楽天・ヤフショ・メルカリと同じ扱い（依頼主設定の保存では消さない）
+// 発送方法の選択（お客様管理番号 → 7択の値）と個口数（→ 2〜PARCEL_MAX）。楽天・ヤフショ・メルカリと同じ扱い（依頼主設定の保存では消さない）
 const qoo10ShipChoice = new Map();
 const qoo10ParcelChoice = new Map();
 let qoo10ShipListOpen = null;          // 一覧の開閉（null＝初回の自動判定）
 let qoo10ShipAutoSeen = new Set();     // 前回の描画で「開いて確認が要る」だったカート
-function qoo10NoParcel(m) { return m === QOO10_NONE || m === QOO10_SKIP; }
+function qoo10NoParcel(m) { return m === QOO10_NONE || shipIsSkipLike(m); }
 function qoo10ParcelCount(o) {
   if (!o || qoo10NoParcel(qoo10ResolvedMethod(o))) return 1;
   return qoo10ParcelChoice.get(o.orderNumber) || 1;
 }
-function qoo10InitialMethod(o) { return o.initialMethod || QOO10_INITIAL_METHOD; }
+function qoo10InitialMethod(o) {
+  if (mcfNumberOf('qoo10', o.orderNumber)) return QOO10_MCF;   // mcfopt：07_MCF に CONSUMER- 番号が登録済み
+  return o.initialMethod || QOO10_INITIAL_METHOD;
+}
 function qoo10ResolvedMethod(o) { return qoo10ShipChoice.get(o.orderNumber) || qoo10InitialMethod(o); }
 function qoo10IsMethodOption(m) { return QOO10_METHOD_OPTIONS.some(([v]) => v === m); }
 function qoo10IsUnknownMethod(o) { return !qoo10IsMethodOption(qoo10ResolvedMethod(o)); }
@@ -10134,6 +10543,7 @@ function renderQoo10Results(parsed) {
       alerts: orderNosLine + alertLine + multiDestLine + noPrefLine + dtWarn,
       lines: o.lines,
       shipSelect, parcelSelect, shipExtra,
+      mcf: mcfRowHtml('qoo10', o.orderNumber, qoo10ResolvedMethod(o)),
       bg: rowBg(o),
     });
   }).join('');
@@ -10167,6 +10577,7 @@ function renderQoo10Results(parsed) {
     shipHead.textContent = (unknown ? '⚠ ' : '✓ ')
       + `発送方法：ネコポス ${n(QOO10_NEKOPOS)}／宅急便コンパクト ${n(QOO10_COMPACT)}／クリックポスト ${n(QOO10_CLICKPOST)}`
       + `／宅急便 ${n(QOO10_TAKKYUBIN)}／送り状なし ${n(QOO10_NONE)}／本日出荷しない ${n(QOO10_SKIP)}`
+      + (n(QOO10_MCF) ? `／MCF で出荷 ${n(QOO10_MCF)}` : '')   // mcfopt：あるときだけ
       + (unknown ? `／不明 ${unknown}` : '')
       + parcelHeadText(data.orders.filter(o => !qoo10NoParcel(qoo10ResolvedMethod(o))).map(qoo10ParcelCount))
       + (switched ? `／判定から変更 ${switched}件` : '')
