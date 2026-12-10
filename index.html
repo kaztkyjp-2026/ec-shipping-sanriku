@@ -1078,16 +1078,22 @@ function mcfTrkApplyRows(rows) {
   return changed;
 }
 // メルカリの MCF の注文のうち、CONSUMER- 番号と追跡番号の両方が入っているもの（一括発送通知に足す候補）。
-// [{ orderNumber, no, carrier, nums }]（注文番号の順）
+// [{ orderNumber, no, carrier, nums, at（入力時刻） }]（注文番号の順）
 function mcfMercariTracked() {
   const out = [];
   for (const [k, e] of mcfReg) {
     if (!k.startsWith('mercari\u001f') || !e.no) continue;
     const id = k.slice('mercari\u001f'.length);
     const t = mcfTrackOf('mercari', id);
-    if (t) out.push({ orderNumber: id, no: e.no, carrier: t.carrier, nums: t.nums });
+    if (t) out.push({ orderNumber: id, no: e.no, carrier: t.carrier, nums: t.nums, at: mcfTrk.get(mcfKey('mercari', id)).at });
   }
   return out.sort((a, b) => a.orderNumber.localeCompare(b.orderNumber));
+}
+// mcfquiet（2026-12-10）：今日のデータに無い MCF の注文を黄で出すか。追跡番号の入力時刻（07 の最新の行）が作業日より前なら
+// 前の日に報告済みとみなして出さない。作業日・入力時刻が分からないときは今までどおり出す
+function mcfNotInTodayLoud(m, workDate) {
+  const d = String((m && m.at) || '').slice(0, 10);
+  return !(workDate && /^\d{4}-\d{2}-\d{2}$/.test(d) && d < workDate);
 }
 // mcftrk3：楽天の MCF 分（ひとことメモに CONSUMER- がある注文）のうち、追跡番号が入っているもの（発送完了報告に足す候補）。
 // CONSUMER- 番号はメモから取るため 07 の登録（mcf_reg）は見ない。[{ orderNumber, carrier, nums, shipDate }]（注文番号の順）
@@ -1095,7 +1101,7 @@ function mcfRakutenTracked() {
   const out = [];
   for (const [k, e] of mcfTrk) {
     if (!k.startsWith('rakuten\u001f') || !e.nums.length) continue;
-    out.push({ orderNumber: k.slice('rakuten\u001f'.length), carrier: e.carrier, nums: e.nums.slice(), shipDate: e.shipDate || '' });
+    out.push({ orderNumber: k.slice('rakuten\u001f'.length), carrier: e.carrier, nums: e.nums.slice(), shipDate: e.shipDate || '', at: e.at });
   }
   return out.sort((a, b) => a.orderNumber.localeCompare(b.orderNumber));
 }
@@ -6909,7 +6915,7 @@ async function s2ConvertRun(auth) {
         + 'STEP 1 で楽天市場のCSVを読み込んでください（Amazon分の出力は続行します）'));
     } else {
       const rep = buildRakutenShippingReport(allRakuten, rParsed.groups, essToday(), rDetailIds,
-        { tracked: rkMcfTracked, mcfExcluded: rParsed.mcfExcluded, shippedMap: rShipped });
+        { tracked: rkMcfTracked, mcfExcluded: rParsed.mcfExcluded, shippedMap: rShipped, workDate: essWorkStamp().date });
       rkMcfIncluded = new Set(rep.mcfIncluded.map(x => x.orderNumber));
       const item = document.createElement('div');
       item.className = rep.matchedCount ? 'result-item success' : 'result-item error';
@@ -7005,7 +7011,7 @@ async function s2ConvertRun(auth) {
         + 'メルカリShopsの一括発送通知用のファイルは作っていません。'
         + 'STEP 1 でメルカリShopsの注文データを読み込んでください（他のモールの出力は続行します）'));
     } else {
-      const rep = buildMercariBulkShip(allMercari, mFile, mParsed, essToday(), mcfTracked);
+      const rep = buildMercariBulkShip(allMercari, mFile, mParsed, essToday(), mcfTracked, essWorkStamp().date);
       mcfMercariIncluded = new Set(rep.mcfIncluded.map(x => x.orderNumber));
       const item = document.createElement('div');
       item.id = 's2-mercari-result';
@@ -9110,12 +9116,14 @@ function normalizeRakutenShipDate(dateRaw) {
 // today         … 出荷漏れ判定の基準日（buildRakutenPickingData と同じく引数化）
 // detailIdsMap  … 発送完了報告用DLデータの Map<注文番号, 発送明細ID[]>（parseRakutenShipDl）。
 //                  未読込（null・省略）なら発送明細IDは全行空欄
-// mcf           … mcftrk3（2026-12-10）：MCF 分の追跡番号。{ tracked: mcfRakutenTracked()（[{ orderNumber, carrier, nums, shipDate }]）,
+// mcf           … mcftrk3（2026-12-10）：MCF 分の追跡番号。{ tracked: mcfRakutenTracked()（[{ orderNumber, carrier, nums, shipDate, at }]）,
 //                  mcfExcluded: 通常購入データの mcfExcluded（送付先ID・注文日時つき）, shippedMap: 発送完了報告用DLの shippedMap（無ければ null） }。
 //                  省略・tracked が空なら従来どおり。足す行は自社出荷分の行の後ろ（自社出荷分の行・並び・バイト列は変えない）。
 //                  列は同じ（注文番号・送付先ID・発送明細ID・お荷物伝票番号・配送会社・発送日）。配送会社はヤマト 1001／日本郵便 1003／Amazon の配送 1000。
-//                  載せないもの：B2・クリックポストの伝票も出ている注文（mcfDouble・赤）、今回の通常購入データの MCF 分に無い・発送完了報告済みの注文
-//                  （mcfNotInToday・黄）、送付先IDが取れない等で自動で作れない注文（mcfManual・赤）
+//                  載せないもの：B2・クリックポストの伝票も出ている注文（mcfDouble・赤）、今回の通常購入データの MCF 分に無い注文
+//                  （mcfNotInToday・黄）、送付先IDが取れない等で自動で作れない注文（mcfManual・赤）、発送完了報告済みの注文（何も出さない）。
+//                  mcfquiet（2026-12-10）：mcf.workDate（作業日 'YYYY-MM-DD'）があれば、MCF 分に無い注文のうち追跡番号の入力時刻
+//                  （tracked の at）が作業日より前のものは前の日に報告済みとみなし、黄にも出さない（mcfNotInTodayLoud）
 function buildRakutenShippingReport(b2RakutenRows, rakutenGroups, today, detailIdsMap, mcf) {
   // --- STEP1側（注文番号 → 送付先ID）。RMSテンプレートは不要で、通常購入データの
   //     「送付先ID」列がテンプレートの送付先IDと一致することを実データで確認済み。 ---
@@ -9192,14 +9200,14 @@ function buildRakutenShippingReport(b2RakutenRows, rakutenGroups, today, detailI
       const orderNumber = m.orderNumber;
       const trackings = `${mcfTrkCarrierLabel(m.carrier)} ${m.nums.join(' / ')}`;
       if (b2ByOrder.has(orderNumber)) { mcfDouble.push({ orderNumber, trackings }); continue; }
+      // mcfquiet：発送完了報告済み（RMS にお荷物伝票番号あり）は何も出さない（入力日に関係なく）
+      if (mcf.shippedMap && mcf.shippedMap.get(orderNumber)) continue;
       const o = mcfByOrder.get(orderNumber);
       if (!o) {
+        // mcfquiet：入力時刻が作業日より前なら前の日に報告済みとみなして何も出さない
+        if (!mcfNotInTodayLoud(m, mcf.workDate)) continue;
         mcfNotInToday.push({ orderNumber, trackings, reason: groupByOrder.has(orderNumber)
           ? '今回の通常購入データではひとことメモに CONSUMER- が無い' : '今回の通常購入データ（発送待ち）に無い' });
-        continue;
-      }
-      if (mcf.shippedMap && mcf.shippedMap.get(orderNumber)) {
-        mcfNotInToday.push({ orderNumber, trackings, reason: '発送完了報告済み（RMS にお荷物伝票番号あり）' });
         continue;
       }
       const manual = reason => mcfManual.push({ orderNumber, trackings, reason });
@@ -10615,7 +10623,9 @@ function mercariAsciiCell(u8, span) {
 // mcf    … MCF の追跡番号が入った注文（mcftrk・2026-12-10。mcfMercariTracked：[{ orderNumber, carrier, nums }]）。
 //          自社出荷分と同じ作り（注文データの行を残し shipping_tracking_info を埋める）で足す。自社出荷分の行・並び・バイト列は変えない。
 //          載せないもの：今日の注文データの出荷対象に無い注文（mcfNotInToday：通知済みなど）・B2・クリックポストの伝票も出ている注文（mcfDouble）
-function buildMercariBulkShip(rows, file, parsed, today, mcf) {
+// mcfWorkDate … mcfquiet（2026-12-10）：作業日 'YYYY-MM-DD'。出荷対象に無い注文のうち、追跡番号の入力時刻（mcf の at）が
+//          作業日より前のものは前の日に通知済みとみなし、黄（mcfNotInToday）にも出さない（mcfNotInTodayLoud。省略なら今までどおり）
+function buildMercariBulkShip(rows, file, parsed, today, mcf, mcfWorkDate) {
   const byOrder = new Map();   // order_id → { tracks:[{carrier, number}]（重複なし・出てきた順）, partial }
   for (const r of (rows || [])) {
     if (!r.orderNumber || !r.trackingRaw) continue;
@@ -10648,7 +10658,7 @@ function buildMercariBulkShip(rows, file, parsed, today, mcf) {
     const trackings = `${mcfTrkCarrierLabel(m.carrier)} ${m.nums.join(' / ')}`;
     if (byOrder.has(m.orderNumber)) { mcfDouble.push({ orderNumber: m.orderNumber, trackings }); continue; }
     if (!parsed.fileOrderIds.has(m.orderNumber) || parsed.excludedReason.has(m.orderNumber)) {
-      mcfNotInToday.push({ orderNumber: m.orderNumber, trackings,
+      if (mcfNotInTodayLoud(m, mcfWorkDate)) mcfNotInToday.push({ orderNumber: m.orderNumber, trackings,
         reason: parsed.excludedReason.get(m.orderNumber) || '今回の注文データに無い' });
       continue;
     }
