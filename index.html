@@ -986,12 +986,28 @@ function mcfApplyRows(rows) {
 // carrier：'yamato'・'japanpost'・'amazon'（一括発送通知の書き方は MERCARI_TRACKING_TEXT）
 const MCF_TRK_HEADER = ['モール', '注文番号', '配送会社', '追跡番号', '入力時刻'];
 const MCF_TRK_CARRIERS = [['yamato', 'ヤマト運輸'], ['japanpost', '日本郵便'], ['amazon', 'Amazon の配送']];
-const mcfTrk = new Map();   // key → { carrier, nums:[...], at }（nums が空＝消した）
-// 登録されている追跡番号 { carrier, nums }。無い・消したものは null
+const mcfTrk = new Map();   // key → { carrier, nums:[...], at, shipDate? }（nums が空＝消した。shipDate は楽天だけ＝mcftrk3）
+// mcftrk3（2026-12-10）：楽天の MCF 分は発送完了報告に発送日が要るため、楽天の行だけ6列目「発送日」（'YYYY-MM-DD'）を持つ。
+// メルカリの行・ファイルは mcftrk のまま（5列）。6列のファイルは mcftrk の版（b1a43ce）では mcf_reg の読み取りに回り、
+// 4列目（追跡番号）が入力時刻の形でないため読み飛ばされる（CONSUMER- 番号の登録は変わらない）
+const MCF_TRK_HEADER_SHIPDATE = [...MCF_TRK_HEADER, '発送日'];
+// 登録されている追跡番号 { carrier, nums, shipDate? }。無い・消したものは null（shipDate は楽天で発送日があるときだけ）
 function mcfTrackOf(mall, id) {
   if (id == null || id === '') return null;
   const e = mcfTrk.get(mcfKey(mall, String(id)));
-  return e && e.nums.length ? { carrier: e.carrier, nums: e.nums.slice() } : null;
+  return e && e.nums.length ? { carrier: e.carrier, nums: e.nums.slice(), ...(e.shipDate ? { shipDate: e.shipDate } : {}) } : null;
+}
+// mcftrk3：発送日（'YYYY-MM-DD'）の検査。暦としてありえる日付で、作業日より後でないこと。→ { ok, value, error }
+function mcfTrkShipDateCheck(raw, today) {
+  const v = String(raw == null ? '' : raw).trim();
+  if (!v) return { ok: false, error: '発送日を入れてください（保存していません）' };
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
+  const d = m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : null;
+  if (!m || d.getUTCFullYear() !== +m[1] || d.getUTCMonth() !== +m[2] - 1 || d.getUTCDate() !== +m[3]) {
+    return { ok: false, error: `発送日の形が正しくありません：${v}（保存していません）` };
+  }
+  if (today && v > today) return { ok: false, error: `発送日が作業日（${today}）より後です：${v}（保存していません）` };
+  return { ok: true, value: v };
 }
 function mcfTrkCarrierLabel(c) { const x = MCF_TRK_CARRIERS.find(([v]) => v === c); return x ? x[1] : c; }
 // 画面・結果欄に出す追跡番号の文（例「ヤマト運輸 123456789012 / 123456789013」）
@@ -1012,17 +1028,23 @@ function mcfTrkNormalize(carrier, raw) {
   if (bad) return { ok: false, error: `${what}：${bad}（保存していません）` };
   return { ok: true, nums: Array.from(new Set(toks)) };
 }
-// 保存するファイルの中身（UTF-8・CRLF・見出し付き）
-function mcfTrkFileText(mall, id, carrier, nums, at) {
+// 保存するファイルの中身（UTF-8・CRLF・見出し付き）。楽天（mcftrk3）だけ6列目に発送日（消したときは空）
+function mcfTrkFileText(mall, id, carrier, nums, at, shipDate) {
+  if (mall === 'rakuten') {
+    return [MCF_TRK_HEADER_SHIPDATE, [mall, id, nums.length ? carrier : '', nums.join(' '), at, nums.length ? (shipDate || '') : '']]
+      .map(toCsvLine).join('\r\n') + '\r\n';
+  }
   return [MCF_TRK_HEADER, [mall, id, nums.length ? carrier : '', nums.join(' '), at]].map(toCsvLine).join('\r\n') + '\r\n';
 }
-// 07_MCF のファイル1本が追跡番号のファイル（見出しが MCF_TRK_HEADER）か
+// 07_MCF のファイル1本が追跡番号のファイル（見出しが MCF_TRK_HEADER。楽天の発送日付き＝mcftrk3 も）か
 function mcfIsTrkFile(bytes) {
   const text = new TextDecoder('utf-8').decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)).replace(/^﻿/, '');
   const first = text.split(/\r\n|\n|\r/).find(l => l.trim()) || '';
-  return parseCsvLine(first).map(x => String(x == null ? '' : x).trim()).join('\u001f') === MCF_TRK_HEADER.join('\u001f');
+  const h = parseCsvLine(first).map(x => String(x == null ? '' : x).trim()).join('\u001f');
+  return h === MCF_TRK_HEADER.join('\u001f') || h === MCF_TRK_HEADER_SHIPDATE.join('\u001f');
 }
-// 追跡番号のファイル1本 → [{ mall, orderId, carrier, nums, at }]。見出し・形の合わない行は読み飛ばす
+// 追跡番号のファイル1本 → [{ mall, orderId, carrier, nums, at, shipDate? }]。見出し・形の合わない行は読み飛ばす
+// （shipDate は6列目があるとき＝楽天。形の検査は使う側＝発送完了報告で行う）
 function mcfTrkParseFile(bytes) {
   const text = new TextDecoder('utf-8').decode(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)).replace(/^﻿/, '');
   const out = [];
@@ -1035,20 +1057,21 @@ function mcfTrkParseFile(bytes) {
     if (!nums) { out.push({ mall, orderId, carrier: '', nums: [], at }); continue; }
     const r = mcfTrkNormalize(carrier, nums);
     if (!r.ok) continue;
-    out.push({ mall, orderId, carrier, nums: r.nums, at });
+    out.push({ mall, orderId, carrier, nums: r.nums, at, ...(c[5] ? { shipDate: c[5] } : {}) });
   }
   return out;
 }
 // 読んだ行を入れる（mcfApplyRows と同じ規則：入力時刻の順、今あるものより古い行は入れない）。戻り値：変わった注文のキーの集合
 function mcfTrkApplyRows(rows) {
   const changed = new Set();
-  const sig = e => e ? `${e.nums.length ? e.carrier : ''}|${e.nums.join(' ')}` : '|';
+  const sig = e => e ? `${e.nums.length ? e.carrier : ''}|${e.nums.join(' ')}|${e.nums.length ? (e.shipDate || '') : ''}` : '||';
   const sorted = rows.map((r, i) => ({ r, i })).sort((a, b) => a.r.at.localeCompare(b.r.at) || a.i - b.i).map(x => x.r);
   for (const r of sorted) {
     const k = mcfKey(r.mall, r.orderId);
     const cur = mcfTrk.get(k);
     if (cur && cur.at > r.at) continue;
-    const next = { carrier: r.nums.length ? r.carrier : '', nums: r.nums.slice(), at: r.at };
+    const next = { carrier: r.nums.length ? r.carrier : '', nums: r.nums.slice(), at: r.at,
+      ...(r.nums.length && r.shipDate ? { shipDate: r.shipDate } : {}) };
     if (sig(cur) !== sig(next)) changed.add(k);
     mcfTrk.set(k, next);
   }
@@ -1066,6 +1089,45 @@ function mcfMercariTracked() {
   }
   return out.sort((a, b) => a.orderNumber.localeCompare(b.orderNumber));
 }
+// mcftrk3：楽天の MCF 分（ひとことメモに CONSUMER- がある注文）のうち、追跡番号が入っているもの（発送完了報告に足す候補）。
+// CONSUMER- 番号はメモから取るため 07 の登録（mcf_reg）は見ない。[{ orderNumber, carrier, nums, shipDate }]（注文番号の順）
+function mcfRakutenTracked() {
+  const out = [];
+  for (const [k, e] of mcfTrk) {
+    if (!k.startsWith('rakuten\u001f') || !e.nums.length) continue;
+    out.push({ orderNumber: k.slice('rakuten\u001f'.length), carrier: e.carrier, nums: e.nums.slice(), shipDate: e.shipDate || '' });
+  }
+  return out.sort((a, b) => a.orderNumber.localeCompare(b.orderNumber));
+}
+// mcftrk3：楽天の通常購入データの MCF 分（parseRakutenCsv の mcfExcluded。明細行ごと）を注文ごとにまとめる。
+// → [{ orderNumber, consumerNo（メモの CONSUMER-…。複数は半角空白で区切る。無ければ ''）, destIds:[...], orderedAt, productName }]（出てきた順）
+function rakutenMcfOrders(parsed) {
+  const m = new Map();
+  for (const x of ((parsed && parsed.mcfExcluded) || [])) {
+    let e = m.get(x.orderNumber);
+    if (!e) {
+      const nos = Array.from(String(x.memo || '').matchAll(/CONSUMER-[^\s　,，、"'「」()（）]+/g), a => a[0]);
+      e = { orderNumber: x.orderNumber, consumerNo: Array.from(new Set(nos)).join(' '), destIds: [], orderedAt: x.orderedAt || '', names: [] };
+      m.set(x.orderNumber, e);
+    }
+    if (x.destId && !e.destIds.includes(x.destId)) e.destIds.push(x.destId);
+    if (!e.orderedAt && x.orderedAt) e.orderedAt = x.orderedAt;
+    e.names.push(x.productName || '');
+  }
+  return Array.from(m.values()).map(({ names, ...e }) => ({ ...e, productName: (names[0] || '') + (names.length > 1 ? ` 他${names.length - 1}点` : '') }));
+}
+// mcftrk3：MCF の発送通知の遅れ（注文日から MCF_LATE_DAYS 日以上たっても追跡番号が無い）。
+// 注文日の形：'YYYY-MM-DD…'・'YYYY/M/D…'・'YYYY年M月D日…'（楽天の注文日時・メルカリの purchase_date）。読めなければ null
+const MCF_LATE_DAYS = 3;
+function mcfDaysSince(raw, today) {
+  const m = /^(\d{4})[-\/年](\d{1,2})[-\/月](\d{1,2})/.exec(String(raw == null ? '' : raw).trim());
+  if (!m) return null;
+  const t = today || essToday();
+  const oDay = Date.UTC(+m[1], +m[2] - 1, +m[3]) / 86400000;
+  const tDay = Date.UTC(t.getFullYear(), t.getMonth(), t.getDate()) / 86400000;
+  return tDay - oDay;
+}
+function mcfLateText(orderNumber, days) { return `MCF の発送通知が遅れています：${orderNumber}（${days}日）`; }
 // ネコポス以外の強さ。1注文に複数の判定が混ざったら強い方を採る
 // （宅急便・別発行 ＞ 宅急便コンパクト ＞ ネコポス。1明細でも別発行なら注文ごと別発行）。
 const AMAZON_METHOD_RANK = { [AMAZON_NEKOPOS]: 0, [AMAZON_COMPACT]: 1, [AMAZON_TAKKYUBIN]: 2 };
@@ -4250,6 +4312,8 @@ let mcfRegLoad = null;      // null＝まだ読んでいない／'ok'＝読ん�
 let mcfRegLoading = null;   // 読んでいる途中の Promise（二重に読まない）
 // メルカリの一覧に出している注文（renderMercariResults の data.orders。未読込は null）。未登録の印と STEP 2 の一覧に使う
 let mercariShownOrders = null;
+// mcftrk3：STEP 1 の楽天の MCF 分の欄に出している注文（rakutenMcfOrders の戻り値。遅れの一覧に使う）。null＝楽天を読み込んでいない
+let rakutenMcfShown = null;
 // 発送方法の選択（注文番号 → 値）の置き場
 function mcfChoiceMap(mall) {
   return { amazon: amazonShipChoice, rakuten: rakutenShipChoice, yahoo: yahooShipChoice, mercari: mercariShipChoice, qoo10: qoo10ShipChoice }[mall] || null;
@@ -4335,15 +4399,19 @@ function mcfSave(mall, id, no) {
     { stamp: st, key: `mcf_reg:${mall}:${id}`, failText: '⚠ 07_MCF（CONSUMER- 番号）の保存に失敗' });
 }
 // 一覧の行の CONSUMER- 番号の欄（全モール。「MCF で出荷」のときだけ見せる）。メルカリは未登録の印も持つ
-function mcfRowHtml(mall, id, m) {
+// orderedAt：注文日（メルカリの purchase_date。mcftrk3：注文日から3日以上たっても追跡番号が無ければ行に赤の印。それ以外のモールは渡さない）
+function mcfRowHtml(mall, id, m, orderedAt) {
   const no = mcfNumberOf(mall, id);
   const show = m === SHIP_MCF;
   const miss = mall === 'mercari'
     ? `<div class="sl-mcf-miss"${show && !no ? '' : ' style="display:none;"'}>⚠ MCF 番号が未登録：${esc(id)}</div>` : '';
+  const days = mall === 'mercari' && orderedAt ? mcfDaysSince(orderedAt) : null;
+  const late = days != null && days >= MCF_LATE_DAYS
+    ? `<div class="sl-mcf-late"${mcfTrackOf(mall, id) ? ' style="display:none;"' : ''}>⛔ ${esc(mcfLateText(id, days))}</div>` : '';
   return `<div class="sl-mcf" data-mall="${esc(mall)}" data-order="${esc(id)}"${show ? '' : ' style="display:none;"'}>`
     + `<label class="sl-ctrl-item"><span class="sl-ctrl-label">CONSUMER- 番号</span>`
     + `<input type="text" class="mcf-no" value="${esc(no)}" placeholder="CONSUMER-…" autocomplete="off" spellcheck="false"></label>`
-    + `<span class="mcf-msg"></span>${miss}${mall === 'mercari' ? mcfTrkBoxHtml(id, !!no) : ''}</div>`;
+    + `<span class="mcf-msg"></span>${miss}${late}${mall === 'mercari' ? mcfTrkBoxHtml(id, !!no) : ''}</div>`;
 }
 // mcftrk：メルカリの行の追跡番号の欄（CONSUMER- 番号が登録済みのときだけ見せる）。配送会社と追跡番号（複数は空白で区切る）。
 // 未入力のときは「追跡番号待ち」の印（翌日以降に出るのが普通のため赤にしない）
@@ -4369,15 +4437,17 @@ function mcfUpdateRowMiss(box) {
   miss.style.display = sel && sel.value === SHIP_MCF && !mcfNumberOf(box.dataset.mall, box.dataset.order) ? '' : 'none';
 }
 // mcftrk：追跡番号を保存する（追記型：1回の入力＝1ファイル）。保存の結果は STEP 1 の帯（CONSUMER- 番号と同じ）
-function mcfTrkSave(mall, id, carrier, nums) {
+// shipDate：発送日（楽天だけ。mcftrk3）
+function mcfTrkSave(mall, id, carrier, nums, shipDate) {
   const st = essWorkStamp();
   const at = mcfAtOf(st);
-  mcfTrk.set(mcfKey(mall, id), { carrier: nums.length ? carrier : '', nums: nums.slice(), at });
-  const bytes = new TextEncoder().encode(mcfTrkFileText(mall, id, carrier, nums, at));
+  mcfTrk.set(mcfKey(mall, id), { carrier: nums.length ? carrier : '', nums: nums.slice(), at,
+    ...(nums.length && shipDate ? { shipDate } : {}) });
+  const bytes = new TextEncoder().encode(mcfTrkFileText(mall, id, carrier, nums, at, shipDate));
   return essSaveAndReport('s1', 'mcf_trk', mall, bytes, `${MCF_MALL_LABEL[mall] || mall} ${id} 追跡番号${nums.length ? '' : '（消した記録）'}`,
     { stamp: st, key: `mcf_trk:${mall}:${id}`, failText: '⚠ 07_MCF（MCF の追跡番号）の保存に失敗' });
 }
-// 追跡番号の欄の表示を今の登録に合わせる（入力欄の値・配送会社・「追跡番号待ち」の印）
+// 追跡番号の欄の表示を今の登録に合わせる（入力欄の値・配送会社・発送日（楽天）・「追跡番号待ち」と遅れ（mcftrk3）の印）
 function mcfTrkSyncBox(box) {
   const trk = box && box.querySelector('.sl-mcf-trk');
   if (!trk) return;
@@ -4385,46 +4455,70 @@ function mcfTrkSyncBox(box) {
   const sel = trk.querySelector('select.mcf-trk-carrier'), inp = trk.querySelector('input.mcf-trk-no');
   if (sel) sel.value = t ? t.carrier : '';
   if (inp) { inp.value = t ? t.nums.join(' ') : ''; inp.classList.remove('mcf-bad'); }
+  const dt = trk.querySelector('input.mcf-trk-date');
+  if (dt) { dt.value = (t && t.shipDate) || essWorkStamp().date; dt.classList.remove('mcf-bad'); }
   const wait = trk.querySelector('.sl-mcf-trk-wait');
   if (wait) wait.style.display = t ? 'none' : '';
+  mcfSyncLateMark(box);
+}
+// mcftrk3：行の遅れの印（.sl-mcf-late）を追跡番号の有無に合わせる
+function mcfSyncLateMark(box) {
+  const late = box && box.querySelector('.sl-mcf-late');
+  if (late) late.style.display = mcfTrackOf(box.dataset.mall, box.dataset.order) ? 'none' : '';
 }
 // 07_MCF を読んで追跡番号が変わった注文の行を描き直す（一覧の組み直しはしない）。STEP 2 のボタンの可否も合わせる
+// （mcftrk3：楽天の MCF 分の行 .r-mcf-row も同じ。遅れの一覧も描き直す）
 function mcfTrkSyncRows(changed) {
   if (changed && changed.size) {
     for (const k of changed) {
       const [mall, id] = k.split('\u001f');
-      document.querySelectorAll('.sl-mcf').forEach(box => {
-        if (box.dataset.mall === mall && box.dataset.order === id) { mcfTrkSyncBox(box); mcfUpdateRowMiss(box); }
+      document.querySelectorAll('.sl-mcf, .r-mcf-row').forEach(box => {
+        if (box.dataset.mall !== mall || box.dataset.order !== id) return;
+        mcfTrkSyncBox(box);
+        if (box.classList.contains('sl-mcf')) mcfUpdateRowMiss(box);
       });
     }
+    mcfRenderLate();
   }
   try { updateS2ConvertEnabled(); } catch (_) {}
 }
-// 追跡番号の欄の確定（配送会社・追跡番号の change）：検査 → 登録・保存。形の合わないものは赤で知らせて保存しない
+// 追跡番号の欄の確定（配送会社・追跡番号・発送日（楽天）の change）：検査 → 登録・保存。形の合わないものは赤で知らせて保存しない
+// mcftrk3：楽天の MCF 分の行（.r-mcf-row）は発送日も要る（必須。初期値は作業日）。発送日だけ直したときも保存する
 function mcfTrkCommit(el) {
-  const box = el.closest('.sl-mcf');
+  const box = el.closest('.sl-mcf, .r-mcf-row');
   const trk = el.closest('.sl-mcf-trk');
   if (!box || !trk) return;
   const mall = box.dataset.mall, id = box.dataset.order;
   const sel = trk.querySelector('select.mcf-trk-carrier'), inp = trk.querySelector('input.mcf-trk-no');
+  const dt = trk.querySelector('input.mcf-trk-date');
   const msg = trk.querySelector('.mcf-trk-msg');
   const r = mcfTrkNormalize(sel.value, inp.value);
-  if (!r.ok) {
-    inp.classList.add('mcf-bad');
-    msg.className = 'mcf-trk-msg bad';
-    msg.textContent = `⛔ ${r.error}`;
-    return;
-  }
+  const bad = (x, text) => { x.classList.add('mcf-bad'); msg.className = 'mcf-trk-msg bad'; msg.textContent = `⛔ ${text}`; };
+  if (!r.ok) { bad(inp, r.error); return; }
   inp.classList.remove('mcf-bad');
+  let shipDate = '';
+  if (dt) {
+    dt.classList.remove('mcf-bad');
+    if (r.nums.length) {
+      const d = mcfTrkShipDateCheck(dt.value, essWorkStamp().date);
+      if (!d.ok) { bad(dt, d.error); return; }
+      shipDate = d.value;
+    }
+  }
   inp.value = r.nums.join(' ');
   const cur = mcfTrackOf(mall, id);
-  const same = cur ? (r.nums.length && cur.carrier === sel.value && cur.nums.join(' ') === r.nums.join(' ')) : !r.nums.length;
+  const same = cur ? (r.nums.length && cur.carrier === sel.value && cur.nums.join(' ') === r.nums.join(' ')
+    && (!dt || (cur.shipDate || '') === shipDate)) : !r.nums.length;
   if (same) { msg.className = 'mcf-trk-msg'; msg.textContent = ''; return; }
-  mcfTrkSave(mall, id, sel.value, r.nums);
+  mcfTrkSave(mall, id, sel.value, r.nums, shipDate);
   msg.className = 'mcf-trk-msg ok';
-  msg.textContent = r.nums.length ? '✓ 追跡番号を保存しました（Drive の 07_MCF。STEP 2 の一括発送通知に載ります）' : '✓ 追跡番号を消しました（消した記録を 07_MCF に保存）';
+  const where = mall === 'rakuten' ? 'STEP 2 の発送完了報告ファイルに載ります' : 'STEP 2 の一括発送通知に載ります';
+  msg.textContent = r.nums.length ? `✓ 追跡番号を保存しました（Drive の 07_MCF。${where}）` : '✓ 追跡番号を消しました（消した記録を 07_MCF に保存）';
+  if (dt && !r.nums.length) dt.value = essWorkStamp().date;
   const wait = trk.querySelector('.sl-mcf-trk-wait');
   if (wait) wait.style.display = r.nums.length ? 'none' : '';
+  mcfSyncLateMark(box);
+  mcfRenderLate();
   updateS2ConvertEnabled();
 }
 // 欄の確定（change）：検査 → 登録・保存。CONSUMER- で始まらないものは赤で知らせて保存しない
@@ -4470,8 +4564,53 @@ function mcfMissingItem(id, ids) {
   el.appendChild(hint);
   return el;
 }
+// mcftrk3：MCF の発送通知の遅れ（注文日から MCF_LATE_DAYS 日以上たっても追跡番号が無い）の一覧（赤。STEP 1 の各モールの欄・STEP 2 の結果欄で同じ形）
+function mcfLateItem(id, mallLabel, list) {
+  const el = essResultItem('error', '');
+  el.id = id;
+  el.classList.add('mcf-late');
+  el.style.cssText = 'display:block;margin-top:6px;font-weight:700;';
+  const head = document.createElement('div');
+  head.textContent = `⛔ ${mallLabel}：注文日から${MCF_LATE_DAYS}日以上たっても MCF の追跡番号が入っていない注文: ${list.length}件`;
+  el.appendChild(head);
+  for (const x of list) { const d = document.createElement('div'); d.className = 'mcf-line'; d.textContent = mcfLateText(x.orderNumber, x.days); el.appendChild(d); }
+  const hint = document.createElement('div');
+  hint.style.cssText = 'font-weight:400;margin-top:4px;';
+  hint.textContent = 'セラーセントラルで CONSUMER- 番号から出荷の状況を確かめ、追跡番号が出ていれば入れてください（出ていなければ MCF の注文が止まっていないか確かめてください）';
+  el.appendChild(hint);
+  return el;
+}
+// mcftrk3：メルカリの「MCF で出荷」で追跡番号の無い注文のうち、注文日（purchase_date）から3日以上たったもの [{ orderNumber, days }]
+function mcfMercariLate(orders) {
+  const out = [];
+  for (const o of (orders || [])) {
+    if (mercariResolvedMethod(o) !== MERCARI_MCF || mcfTrackOf('mercari', o.orderNumber)) continue;
+    const days = mcfDaysSince(o.purchaseDate);
+    if (days != null && days >= MCF_LATE_DAYS) out.push({ orderNumber: o.orderNumber, days });
+  }
+  return out;
+}
+// mcftrk3：楽天の MCF 分（rakutenMcfOrders）で追跡番号の無い注文のうち、注文日時から3日以上たったもの [{ orderNumber, days }]。
+// 発送完了報告済み（発送完了報告用DLにお荷物伝票番号あり）の注文は除く
+function mcfRakutenLate(mcfOrders, shippedMap) {
+  const out = [];
+  for (const o of (mcfOrders || [])) {
+    if (mcfTrackOf('rakuten', o.orderNumber) || (shippedMap && shippedMap.get(o.orderNumber))) continue;
+    const days = mcfDaysSince(o.orderedAt);
+    if (days != null && days >= MCF_LATE_DAYS) out.push({ orderNumber: o.orderNumber, days });
+  }
+  return out;
+}
+// mcftrk3：STEP 1 の遅れの一覧を描き直す（メルカリの一覧の上 #m-mcf-late-slot・楽天の MCF 分の上 #r-mcf-late-slot）
+function mcfRenderLate() {
+  const ms = document.getElementById('m-mcf-late-slot');
+  if (ms) { ms.innerHTML = ''; const l = mcfMercariLate(mercariShownOrders); if (l.length) ms.appendChild(mcfLateItem('m-mcf-late', 'メルカリShops', l)); }
+  const rs = document.getElementById('r-mcf-late-slot');
+  if (rs) { rs.innerHTML = ''; const l = mcfRakutenLate(rakutenMcfShown, s1RakutenShipped); if (l.length) rs.appendChild(mcfLateItem('r-mcf-late', '楽天市場', l)); }
+}
 // STEP 1 の未登録の印を描き直す（メルカリの一覧の上 #m-mcf-missing と、変換後の結果欄 #s1-mcf-missing）
 function mcfRenderMissing() {
+  mcfRenderLate();   // mcftrk3：発送方法・番号が変わると遅れの一覧も変わる
   const ids = mcfMercariMissing(mercariShownOrders);
   const slot = document.getElementById('m-mcf-missing-slot');
   if (slot) { slot.innerHTML = ''; if (ids.length) slot.appendChild(mcfMissingItem('m-mcf-missing', ids)); }
@@ -4492,10 +4631,49 @@ document.addEventListener('change', ev => {
     mcfRenderMissing();
   } else if (t.matches('input.mcf-no')) {
     mcfCommitInput(t);
-  } else if (t.matches('select.mcf-trk-carrier, input.mcf-trk-no')) {
-    mcfTrkCommit(t);   // mcftrk
+  } else if (t.matches('select.mcf-trk-carrier, input.mcf-trk-no, input.mcf-trk-date')) {
+    mcfTrkCommit(t);   // mcftrk（発送日は楽天の MCF 分＝mcftrk3）
   }
 });
+// mcftrk3：STEP 2 の楽天の MCF 分の一覧（注文番号 → CONSUMER-… → 追跡番号。メルカリと同じ形）と遅れ（注文日時から3日以上・赤）。
+// parsed：楽天分で使った通常購入データ（STEP 1 の画面のもの、または読み直したもの。無ければ null）。
+// 無く、このページで STEP 1 の変換を押していない（読み込み直した後）なら、01_入力 から黙って読み直して MCF 分を探す
+// （MCF 分が無ければ何も出さない。普段の結果欄は変えない）。included：発送完了報告ファイルに載せた MCF 分の注文番号（Set か null）
+async function s2RakutenMcfRender(authResult, parsed, shippedMap, reloadTried, included) {
+  if (!parsed) {
+    if (reloadTried || s1ConvertTried || authResult === 'failed') return;
+    if (!essIsTestStore() && !ESS_OAUTH_CLIENT_ID) return;
+    const re = await s2ReloadS1Input(authResult, 'in_rakuten_order', ['in_rakuten_dl'], '楽天市場の通常購入データ');
+    if (!re.ok) return;
+    try { parsed = parseRakutenCsv(decodeBuffer(re.files.in_rakuten_order.bytes)); } catch (_) { return; }
+    shippedMap = null;
+    if (re.files.in_rakuten_dl) { try { shippedMap = parseRakutenShipDl(decodeBuffer(re.files.in_rakuten_dl.bytes)).shippedMap; } catch (_) {} }
+  }
+  const orders = rakutenMcfOrders(parsed);
+  if (!orders.length) return;
+  const late = mcfRakutenLate(orders, shippedMap);
+  if (late.length) s2Results.appendChild(mcfLateItem('s2-rk-mcf-late', '楽天市場', late));
+  const el = essResultItem('', '');
+  el.id = 's2-rk-mcf-list';
+  el.style.cssText = 'display:block;margin-top:6px;background:#eff6ff;border:1px solid #93c5fd;color:#1e3a8a;';
+  const head = document.createElement('div');
+  head.style.fontWeight = '700';
+  head.textContent = `📦 楽天市場：MCF 分 ${orders.length}件（追跡番号を入れた注文は発送完了報告ファイルに載せます。`
+    + '追跡番号待ちの注文は、セラーセントラルで CONSUMER- 番号から追跡番号を引けるようになったら、STEP 1 の楽天市場の MCF 分の欄で入れてください）';
+  el.appendChild(head);
+  for (const o of orders) {
+    const d = document.createElement('div');
+    d.className = 'mcf-line';
+    const t = mcfTrackOf('rakuten', o.orderNumber);
+    const done = shippedMap && shippedMap.get(o.orderNumber);
+    d.textContent = `${o.orderNumber} → ${o.consumerNo || '（CONSUMER- 番号なし）'}`
+      + (done && !(included && included.has(o.orderNumber)) ? ' → 発送完了報告済み（RMS にお荷物伝票番号あり）'
+        : t ? ` → ${mcfTrkShort(t)}（発送日 ${t.shipDate || '空'}）${included && included.has(o.orderNumber) ? '（発送完了報告ファイルに載せました）' : ''}`
+        : ' → ⏳ 追跡番号待ち');
+    el.appendChild(d);
+  }
+  s2Results.appendChild(el);
+}
 // STEP 2：メルカリの MCF で出した注文の一覧（注文番号 → CONSUMER- 番号）と未登録の印。
 // STEP 1 が画面にあればその選択から作る。ページを読み込み直した後（このページで STEP 1 の変換を押していない）は、
 // 07_MCF の登録と 01_入力 のメルカリの注文データ（reloaded：出荷通知のために読み直したもの。無ければここで読む）から作る
@@ -4527,6 +4705,8 @@ async function s2McfRender(authResult, reloaded, included) {
   if (!mcf.length) return;
   const miss = mcfMercariMissing(mcf);
   if (miss.length) s2Results.appendChild(mcfMissingItem('s2-mcf-missing', miss));
+  const late = mcfMercariLate(mcf);   // mcftrk3：注文日から3日以上たっても追跡番号が無い（赤）
+  if (late.length) s2Results.appendChild(mcfLateItem('s2-mcf-late', 'メルカリShops', late));
   const el = essResultItem('', '');
   el.id = 's2-mcf-list';
   el.style.cssText = 'display:block;margin-top:6px;background:#eff6ff;border:1px solid #93c5fd;color:#1e3a8a;';
@@ -6067,8 +6247,13 @@ function s2McfHasTracking() {
   const ids = new Set(s1MercariParsed.orders.map(o => o.orderNumber));
   return mcfMercariTracked().some(x => ids.has(x.orderNumber));
 }
+// mcftrk3：STEP 1 の楽天の MCF 分に、追跡番号が入った注文があるか（自社出荷分が無い日でも発送完了報告ファイルを作れるように）
+function s2RakutenMcfHasTracking() {
+  if (!s1RakutenParsed || !s1RakutenParsed.mcfExcluded || !s1RakutenParsed.mcfExcluded.length) return false;
+  return s1RakutenParsed.mcfExcluded.some(x => !!mcfTrackOf('rakuten', x.orderNumber));
+}
 function updateS2ConvertEnabled() {
-  s2Convert.disabled = s2Busy || !(s2Files.length > 0 || s2CpHasTracking() || s2McfHasTracking());
+  s2Convert.disabled = s2Busy || !(s2Files.length > 0 || s2CpHasTracking() || s2McfHasTracking() || s2RakutenMcfHasTracking());
 }
 
 // 伝票が2枚以上ある注文（個口数を2以上にした注文、またはB2で同じ注文の送り状が2枚以上発行された）を、出荷通知を出す前に知らせる。
@@ -6658,13 +6843,31 @@ async function s2ConvertRun(auth) {
     if (f.rows) f.data = toSjisUint8(f.rows.map(r => r.join('\t')).join('\r\n') + '\r\n');
   }
 
+  // mcftrk：MCF の追跡番号（07_MCF）。07 をまだ読めていなければここで読む（読み込み直した後など）。
+  // mcftrk3：楽天の発送完了報告にも使うため、楽天分より前で読む（読み方・失敗の扱いは mcftrk のまま。失敗の表示は各モールの所で出す）
+  let mcfTrkErr = '';
+  {
+    const store = essStore();
+    if (mcfRegLoad !== 'ok' && typeof store.listMcf === 'function' && authResult !== 'failed' && (essIsTestStore() || ESS_OAUTH_CLIENT_ID)) {
+      essBusyShow('s2-busy', 'MCF：Drive の 07_MCF から CONSUMER- 番号・追跡番号を読み直し中…');
+      const lr = await mcfLoadRegistry();
+      if (!lr.ok && !lr.skip) mcfTrkErr = lr.error || '読めませんでした';
+      essBusyShow('s2-busy', '出荷通知ファイルを作成中…');
+    }
+  }
+
   // ---- 楽天市場分：送付先IDはSTEP1の通常購入データから引く ----
   // STEP1 の読み込みが画面に無ければ（ページを読み込み直した等）、Drive の 01_入力 の通常購入データ・発送完了報告用DL から読み直す（reload）。
   // 読み直せなければ楽天分だけ赤のエラーにして作らず、Amazon分の出力は通常どおり続行する。
+  // mcftrk3：MCF 分（ひとことメモに CONSUMER-）で追跡番号の入った注文（07_MCF）も同じファイルに足す。自社出荷分が無い日も作る
   let s2Incomplete = cpReloadFailed;   // STEP 1 の情報が無く作れなかったモールがある（作業中の確認を外さない。06 を読み直せなかったときも）
-  if (allRakuten.length) {
-    let rParsed = s1RakutenParsed, rDetailIds = s1RakutenShipDetailIds, rErr = null;
+  const rkMcfTracked = mcfRakutenTracked();
+  let rkParsedUsed = s1RakutenParsed, rkShippedUsed = s1RakutenShipped, rkReloadTried = false;   // mcftrk3：MCF 分の一覧・遅れに使う
+  let rkMcfIncluded = null;   // mcftrk3：発送完了報告ファイルに載せた MCF 分の注文番号（Set。作っていなければ null）
+  if (allRakuten.length || rkMcfTracked.length) {
+    let rParsed = s1RakutenParsed, rDetailIds = s1RakutenShipDetailIds, rShipped = s1RakutenShipped, rErr = null;
     if (!rParsed) {
+      rkReloadTried = true;
       essBusyShow('s2-busy', '楽天市場：Drive の 01_入力 から STEP 1 の通常購入データを読み直し中…');
       const re = await s2ReloadS1Input(authResult, 'in_rakuten_order', ['in_rakuten_dl'], '楽天市場の通常購入データ');
       if (!re.ok) rErr = re.error;
@@ -6674,10 +6877,11 @@ async function s2ConvertRun(auth) {
         catch (e) { rErr = `Drive の 01_入力 の通常購入データを読めません（${e.message}）（${o.name}）`; }
         if (rParsed) {
           // 発送完了報告用DL は発送明細ID にだけ使う。無い・読めないときは STEP 1 で読み込まなかったときと同じく空欄
+          // （mcftrk3：MCF 分が発送完了報告済みかどうかにも使う）
           let note = '。発送完了報告用DL が無いため、発送明細ID は空欄です';
-          rDetailIds = null;
+          rDetailIds = null; rShipped = null;
           if (dl) {
-            try { rDetailIds = parseRakutenShipDl(decodeBuffer(dl.bytes)).detailIdsMap; note = ''; }
+            try { const d = parseRakutenShipDl(decodeBuffer(dl.bytes)); rDetailIds = d.detailIdsMap; rShipped = d.shippedMap; note = ''; }
             catch (e) { note = `。発送完了報告用DL を読めないため（${e.message}）、発送明細ID は空欄です`; }
           }
           s2Results.appendChild(s2ReloadInfoItem('s2-rakuten-reload', '楽天市場', re, [o.name, ...(dl && rDetailIds ? [dl.name] : [])], note));
@@ -6685,7 +6889,18 @@ async function s2ConvertRun(auth) {
       }
       essBusyShow('s2-busy', '出荷通知ファイルを作成中…');
     }
-    if (!rParsed) {
+    if (rParsed) { rkParsedUsed = rParsed; rkShippedUsed = rShipped; }
+    if (mcfTrkErr && rParsed && rParsed.mcfExcluded && rParsed.mcfExcluded.length) {
+      s2Results.appendChild(s2ReloadErrorItem('s2-rk-mcf-trk-err',
+        `⚠ MCF の追跡番号（07_MCF）を読めなかったため、楽天市場の MCF 分は発送完了報告ファイルに載せていません：${mcfTrkErr}`));
+    }
+    if (!rParsed && !allRakuten.length) {
+      // mcftrk3：自社出荷分が無く MCF の追跡番号だけのとき。今日の通常購入データが無ければ作らない（報告済みの注文かもしれないため赤にしない）
+      mcfS2LinesItem(s2Results, 's2-rk-mcf-nofile', 'warn',
+        `📦 楽天市場：MCF の追跡番号が入った注文が${rkMcfTracked.length}件ありますが、今日の楽天市場の通常購入データ（STEP 1）が無いため、`
+        + '発送完了報告ファイルは作っていません。まだ発送完了報告していない注文があれば、STEP 1 で楽天市場のCSVを読み込んでから作り直してください',
+        rkMcfTracked.map(x => `${x.orderNumber} → ${mcfTrkShort(x)}`));
+    } else if (!rParsed) {
       s2Incomplete = true;
       s2Results.appendChild(s2ReloadErrorItem('s2-rakuten-result',
         `⛔ 楽天市場の注文が${new Set(allRakuten.map(r => r.orderNumber)).size}件ありますが、送付先IDを取得できません。`
@@ -6693,16 +6908,23 @@ async function s2ConvertRun(auth) {
         + '楽天市場の発送完了報告ファイルは作っていません。'
         + 'STEP 1 で楽天市場のCSVを読み込んでください（Amazon分の出力は続行します）'));
     } else {
-      const rep = buildRakutenShippingReport(allRakuten, rParsed.groups, essToday(), rDetailIds);
+      const rep = buildRakutenShippingReport(allRakuten, rParsed.groups, essToday(), rDetailIds,
+        { tracked: rkMcfTracked, mcfExcluded: rParsed.mcfExcluded, shippedMap: rShipped });
+      rkMcfIncluded = new Set(rep.mcfIncluded.map(x => x.orderNumber));
       const item = document.createElement('div');
       item.className = rep.matchedCount ? 'result-item success' : 'result-item error';
       // 件数は注文数（Amazon と同じ）。複数個口で行数が増えるときは CSV の行数と複数個口の注文数を併記する
       // （STEP1 の「N件（B2 CSV M行）」と同じ体裁。Amazon は先頭1本を通知・楽天は全伝票を登録＝モールの仕様差）
+      // mcftrk3：MCF 分を載せたときだけ「うち MCF K件」を足す（普段の文言は変えない）
+      const mcfK = rep.mcfIncluded.length;
+      const notes = [];
+      if (rep.matchedCount !== rep.orderCount) notes.push(`発送完了報告CSV ${rep.matchedCount}行`, `うち複数個口 ${rep.multiParcelCount}件`);
+      if (mcfK) notes.push(`うち MCF ${mcfK}件`);
       item.textContent = rep.matchedCount
-        ? `✓ 楽天市場：${rep.orderCount}件`
-          + (rep.matchedCount !== rep.orderCount ? `（発送完了報告CSV ${rep.matchedCount}行・うち複数個口 ${rep.multiParcelCount}件）` : '')
+        ? `✓ 楽天市場：${rep.orderCount}件` + (notes.length ? `（${notes.join('・')}）` : '')
         : '⚠ 楽天市場：出力対象が0件のため、ファイルは生成していません';
-      s2Results.appendChild(item);
+      // MCF の追跡番号だけで自社出荷分が無く、載せる注文も無いとき（報告済みなど）は 0件の行を出さない（下の一覧で分かる）
+      if (rep.matchedCount || allRakuten.length) s2Results.appendChild(item);
       renderRakutenReportWarnings(s2Results, rep);
       if (rep.matchedCount > 0) {
         outputFiles.push({ baseFilename: `rakuten_shipping_report_${nowStamp().ymd}`,
@@ -6710,6 +6932,9 @@ async function s2ConvertRun(auth) {
       }
     }
   }
+
+  // mcftrk3：楽天の MCF 分の一覧（注文番号 → CONSUMER-… → 追跡番号）と遅れ（3日以上）。楽天の結果のすぐ下に出す
+  await s2RakutenMcfRender(authResult, rkParsedUsed, rkShippedUsed, rkReloadTried, rkMcfIncluded);
 
   // ---- ヤフショ分：注文処理実績アップロード用の①出荷完了（注文の完了と出荷通知メールは画面で行う） ----
   // 送付先ID のような STEP 1 の情報は要らない（STEP 1 を読み込んでいれば出荷漏れの候補だけ出す）
@@ -6742,16 +6967,6 @@ async function s2ConvertRun(auth) {
   // STEP 1 の注文データ（元のバイト列）が要る。読み込んでいなければメルカリ分だけ作らず、他のモールの出力は続ける（楽天の送付先IDと同じ）
   // STEP 1 の読み込みが画面に無ければ、Drive の 01_入力 の注文データから読み直す（reload。楽天と同じ）
   // mcftrk：MCF の追跡番号の入った注文（07_MCF）も同じファイルに足す。07 をまだ読めていなければここで読む（読み込み直した後など）
-  let mcfTrkErr = '';
-  {
-    const store = essStore();
-    if (mcfRegLoad !== 'ok' && typeof store.listMcf === 'function' && authResult !== 'failed' && (essIsTestStore() || ESS_OAUTH_CLIENT_ID)) {
-      essBusyShow('s2-busy', 'MCF：Drive の 07_MCF から CONSUMER- 番号・追跡番号を読み直し中…');
-      const lr = await mcfLoadRegistry();
-      if (!lr.ok && !lr.skip) mcfTrkErr = lr.error || '読めませんでした';
-      essBusyShow('s2-busy', '出荷通知ファイルを作成中…');
-    }
-  }
   const mcfTracked = mcfMercariTracked();
   if (mcfTrkErr && (allMercari.length || s1MercariParsed)) {
     s2Results.appendChild(s2ReloadErrorItem('s2-mcf-trk-err',
@@ -6995,6 +7210,8 @@ const SHIP_LIST_CSS = `
       table.ship-list .mcf-trk-msg.bad { color:#b91c1c; }
       table.ship-list .mcf-trk-msg.ok { color:#166534; }
       table.ship-list .sl-mcf-trk-wait { color:#1e40af; font-size:12px; font-weight:700; padding:2px 0; }
+      /* MCF の発送通知の遅れ（mcftrk3） */
+      table.ship-list .sl-mcf-late { color:#b91c1c; font-weight:700; padding:2px 0; }
 `;
 
 // ============================================================
@@ -7459,7 +7676,8 @@ const RAKUTEN_STATUS_SHIPPABLE = '300';   // 発送待ち
 // 戻り値: { groups, statusExcluded, mcfExcluded, needsCheck, unknownMethods }
 //   groups         : [{ orderNumber, shipMethodRaw, shipType, lines:[{name, quantity, sku, itemMgmtNo}] }]
 //   statusExcluded : [{ orderNumber, status, productName }] … 'ステータス' が '300'（発送待ち）以外＝出荷対象外
-//   mcfExcluded    : [{ orderNumber, memo, productName }]  … 'CONSUMER-' を含む＝MCF出荷分（対象外）
+//   mcfExcluded    : [{ orderNumber, memo, productName, destId, orderedAt }]  … 'CONSUMER-' を含む＝MCF出荷分（対象外）。明細行ごと
+//                    （destId＝送付先ID・orderedAt＝注文日時。mcftrk3：MCF 分の追跡番号を発送完了報告に載せるため）
 //   needsCheck     : [{ orderNumber, memo, productName }]  … メモあり（CONSUMER-以外）＝要確認（対象には含める）
 //   unknownMethods : [{ orderNumber, method, productName }] … 未知の配送方法（警告のみ・除外しない）
 // sku は 'SKU管理番号'（空なら '商品管理番号' にフォールバック）。画像参照キーを兼ねる。
@@ -7513,7 +7731,7 @@ function parseRakutenCsv(csvText) {
 
     // 1) ひとことメモ判定：'CONSUMER-' を含む＝MCF（Amazonマルチチャネル）出荷 → 対象外
     if (memo.includes('CONSUMER-')) {
-      mcfExcluded.push({ orderNumber, memo, productName });
+      mcfExcluded.push({ orderNumber, memo, productName, destId: gc(row, '送付先ID'), orderedAt: gc(row, '注文日時') });
       continue;
     }
     if (memo !== '') needsCheck.push({ orderNumber, memo, productName });   // 要確認（対象には含める）
@@ -8385,6 +8603,68 @@ function renderRakutenWarningSection(container, id, headText, columns, rows, kin
   });
 }
 
+// mcftrk3（2026-12-10）：楽天の MCF 分の欄（STEP 1 の楽天の結果欄。「MCF出荷分（CONSUMER-）のため除外」の下）。
+// ひとことメモに CONSUMER- がある注文（parseRakutenCsv の mcfExcluded。B2・ピッキング・梱包リストには入れないまま）を1注文1行で出し、
+// 配送会社・追跡番号・発送日（必須。初期値は作業日）を入れる・直す・消す。見た目・操作・形の確かめ方はメルカリの欄（mcftrk）と同じ
+// （確定は欄の外を押す change。mcfTrkCommit）。保存は 07_MCF（kind mcf_trk・楽天は6列目に発送日）。
+// 発送完了報告済み（発送完了報告用DLにお荷物伝票番号あり）の注文は欄を出さず「報告済み」とだけ出す。
+// 注文日時から3日以上たっても追跡番号が無い注文は、欄の上（#r-mcf-late-slot）と行に赤で出す
+function renderRakutenMcfSection(container, parsed) {
+  const orders = rakutenMcfOrders(parsed);
+  rakutenMcfShown = orders;
+  if (!orders.length) return;
+  const slot = document.createElement('div');
+  slot.id = 'r-mcf-late-slot';
+  container.appendChild(slot);
+  const today = essWorkStamp().date;
+  const rows = orders.map(o => {
+    const id = o.orderNumber;
+    const reported = !!(s1RakutenShipped && s1RakutenShipped.get(id));
+    const t = mcfTrackOf('rakuten', id);
+    const days = mcfDaysSince(o.orderedAt);
+    const head = `<div class="r-mcf-head"><b>${esc(id)}</b> → ${esc(o.consumerNo || '（ひとことメモに CONSUMER- 番号が見つかりません）')}`
+      + `<span class="r-mcf-sub">注文日時 ${esc(o.orderedAt || '（空）')}・${esc(o.productName)}</span></div>`;
+    if (reported) {
+      return `<div class="r-mcf-row" data-mall="rakuten" data-order="${esc(id)}">${head}`
+        + '<div class="r-mcf-done">✓ 発送完了報告済み（RMS にお荷物伝票番号あり）。追跡番号の入力は要りません</div></div>';
+    }
+    const late = days != null && days >= MCF_LATE_DAYS
+      ? `<div class="sl-mcf-late"${t ? ' style="display:none;"' : ''}>⛔ ${esc(mcfLateText(id, days))}</div>` : '';
+    const carrier = t ? t.carrier : '';
+    return `<div class="r-mcf-row" data-mall="rakuten" data-order="${esc(id)}">${head}<div class="sl-mcf-trk"><div class="r-mcf-ctrl">`
+      + `<label><span class="r-mcf-label">配送会社</span><select class="mcf-trk-carrier"><option value=""${carrier ? '' : ' selected'}>配送会社…</option>${
+        MCF_TRK_CARRIERS.map(([v, l]) => `<option value="${esc(v)}"${v === carrier ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`
+      + `<label><span class="r-mcf-label">追跡番号</span><input type="text" class="mcf-trk-no" value="${esc(t ? t.nums.join(' ') : '')}" placeholder="追跡番号（複数は空白で区切る）" autocomplete="off" spellcheck="false"></label>`
+      + `<label><span class="r-mcf-label">発送日</span><input type="date" class="mcf-trk-date" value="${esc((t && t.shipDate) || today)}" max="${esc(today)}"></label>`
+      + `</div><span class="mcf-trk-msg"></span>`
+      + `<div class="sl-mcf-trk-wait"${t ? ' style="display:none;"' : ''}>⏳ 追跡番号待ち（Amazon が出荷すると出ます。多くは翌日以降。入れると STEP 2 の発送完了報告ファイルに載ります）</div>`
+      + `${late}</div></div>`;
+  }).join('');
+  const sec = document.createElement('div');
+  sec.id = 'r-mcf-trk';
+  sec.className = 'result-item';
+  sec.style.cssText = 'display:block;margin-top:6px;background:#eff6ff;border:1px solid #93c5fd;color:#1e3a8a;';
+  sec.innerHTML = `<style>
+      #r-mcf-trk .r-mcf-row { border-top:1px solid #bfdbfe; padding:6px 0; }
+      #r-mcf-trk .r-mcf-head { word-break:break-all; }
+      #r-mcf-trk .r-mcf-sub { margin-left:8px; font-size:12px; color:#475569; }
+      #r-mcf-trk .r-mcf-ctrl { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; margin-top:4px; }
+      #r-mcf-trk .r-mcf-label { font-size:12px; font-weight:700; margin-right:4px; }
+      #r-mcf-trk .mcf-trk-no { width:22em; max-width:100%; font-size:13px; padding:3px 6px; font-family:ui-monospace,Menlo,Consolas,monospace; }
+      #r-mcf-trk .mcf-bad { border:2px solid #dc2626; background:#fef2f2; }
+      #r-mcf-trk .mcf-trk-msg { display:block; font-size:12px; font-weight:700; }
+      #r-mcf-trk .mcf-trk-msg.bad { color:#b91c1c; }
+      #r-mcf-trk .mcf-trk-msg.ok { color:#166534; }
+      #r-mcf-trk .sl-mcf-trk-wait { color:#1e40af; font-size:12px; font-weight:700; padding:2px 0; }
+      #r-mcf-trk .sl-mcf-late { color:#b91c1c; font-weight:700; padding:2px 0; }
+      #r-mcf-trk .r-mcf-done { color:#166534; font-size:12px; font-weight:700; padding:2px 0; }
+    </style>`
+    + `<div style="font-weight:700;">📦 楽天市場：MCF 分 ${orders.length}件（ひとことメモに CONSUMER- がある注文。B2・ピッキング・梱包リストには入りません。`
+    + 'MCF の追跡番号を入れると、STEP 2 の発送完了報告ファイルに載ります）</div>' + rows;
+  container.appendChild(sec);
+  mcfRenderLate();
+}
+
 // 変換結果の画面描画：サマリ → 警告3種 → ピッキングリスト本体（total＋注文別・発送方法プルダウン付き）
 // → 印刷ボタン
 function renderRakutenResults(parsed) {
@@ -8446,6 +8726,7 @@ function renderRakutenResults(parsed) {
     `⚠ MCF出荷分（CONSUMER-）のため除外: ${parsed.mcfExcluded.length}件`,
     ['注文番号', 'ひとことメモ', '商品名'],
     parsed.mcfExcluded.map(x => [x.orderNumber, x.memo, x.productName]), 'error');
+  renderRakutenMcfSection(rResults, parsed);   // mcftrk3：MCF 分の追跡番号の欄（除外の扱いは変えない）
   renderRakutenWarningSection(rResults, 'r-warn-check',
     `⚠ 要確認（対象には含めています）: ${parsed.needsCheck.length}件`,
     ['注文番号', '内容', '商品名'],
@@ -8684,7 +8965,7 @@ function rRefreshView() {
   const oldBtn = document.getElementById('picking-print-wrap');
   if (oldBtn) oldBtn.remove();
   if (s1RakutenParsed) renderRakutenResults(s1RakutenParsed);
-  else { rakutenShipChoice.clear(); rakutenParcelChoice.clear(); }   // 読み込めなかった＝残る注文が無いので選択も残さない
+  else { rakutenShipChoice.clear(); rakutenParcelChoice.clear(); rakutenMcfShown = null; }   // 読み込めなかった＝残る注文が無いので選択も残さない
 }
 
 // 楽天ペイン・ヤフショペイン・メルカリペイン・Qoo10ペインの「出力後に配送方法・個口数を変更しました」の注意。s1ShipChoiceStale が真のときだけ出す
@@ -8801,6 +9082,9 @@ rWireDropzone(rShipDropzone, rShipFileInput, rShipLoadFile);
 // ============================================================
 const RAKUTEN_CARRIER_YAMATO = '1001';   // RMS配送会社コード：ヤマト運輸（B2 で発行した送り状）
 const RAKUTEN_CARRIER_JAPANPOST = '1003';   // RMS配送会社コード：日本郵便（クリックポスト）
+const RAKUTEN_CARRIER_OTHER = '1000';   // RMS配送会社コード：その他（mcftrk3：MCF の「Amazon の配送」）
+// mcftrk3：MCF の追跡番号の配送会社（mcfTrk の carrier）→ RMS配送会社コード
+const RAKUTEN_MCF_CARRIER_CODE = { yamato: RAKUTEN_CARRIER_YAMATO, japanpost: RAKUTEN_CARRIER_JAPANPOST, amazon: RAKUTEN_CARRIER_OTHER };
 const RAKUTEN_REPORT_HEADER = ['注文番号', '送付先ID', '発送明細ID', 'お荷物伝票番号', '配送会社', '発送日'];
 const RAKUTEN_REPORT_MAX_PARCELS = 20;   // 1注文・送付先IDごとに登録できる伝票の上限（RMSマニュアル 000038913 ※1）
 
@@ -8826,7 +9110,13 @@ function normalizeRakutenShipDate(dateRaw) {
 // today         … 出荷漏れ判定の基準日（buildRakutenPickingData と同じく引数化）
 // detailIdsMap  … 発送完了報告用DLデータの Map<注文番号, 発送明細ID[]>（parseRakutenShipDl）。
 //                  未読込（null・省略）なら発送明細IDは全行空欄
-function buildRakutenShippingReport(b2RakutenRows, rakutenGroups, today, detailIdsMap) {
+// mcf           … mcftrk3（2026-12-10）：MCF 分の追跡番号。{ tracked: mcfRakutenTracked()（[{ orderNumber, carrier, nums, shipDate }]）,
+//                  mcfExcluded: 通常購入データの mcfExcluded（送付先ID・注文日時つき）, shippedMap: 発送完了報告用DLの shippedMap（無ければ null） }。
+//                  省略・tracked が空なら従来どおり。足す行は自社出荷分の行の後ろ（自社出荷分の行・並び・バイト列は変えない）。
+//                  列は同じ（注文番号・送付先ID・発送明細ID・お荷物伝票番号・配送会社・発送日）。配送会社はヤマト 1001／日本郵便 1003／Amazon の配送 1000。
+//                  載せないもの：B2・クリックポストの伝票も出ている注文（mcfDouble・赤）、今回の通常購入データの MCF 分に無い・発送完了報告済みの注文
+//                  （mcfNotInToday・黄）、送付先IDが取れない等で自動で作れない注文（mcfManual・赤）
+function buildRakutenShippingReport(b2RakutenRows, rakutenGroups, today, detailIdsMap, mcf) {
   // --- STEP1側（注文番号 → 送付先ID）。RMSテンプレートは不要で、通常購入データの
   //     「送付先ID」列がテンプレートの送付先IDと一致することを実データで確認済み。 ---
   const groupByOrder = new Map();
@@ -8893,6 +9183,41 @@ function buildRakutenShippingReport(b2RakutenRows, rakutenGroups, today, detailI
     if (trackings.length > 1) multiParcelCount++;
   }
 
+  // mcftrk3：MCF 分（ひとことメモに CONSUMER-）の追跡番号を、自社出荷分の行の後ろに足す
+  const mcfIncluded = [], mcfNotInToday = [], mcfDouble = [], mcfManual = [];
+  if (mcf && mcf.tracked && mcf.tracked.length) {
+    const mcfByOrder = new Map(rakutenMcfOrders({ mcfExcluded: mcf.mcfExcluded || [] }).map(o => [o.orderNumber, o]));
+    for (const m of mcf.tracked) {
+      if (!m || !m.orderNumber || !m.nums || !m.nums.length || !RAKUTEN_MCF_CARRIER_CODE[m.carrier]) continue;
+      const orderNumber = m.orderNumber;
+      const trackings = `${mcfTrkCarrierLabel(m.carrier)} ${m.nums.join(' / ')}`;
+      if (b2ByOrder.has(orderNumber)) { mcfDouble.push({ orderNumber, trackings }); continue; }
+      const o = mcfByOrder.get(orderNumber);
+      if (!o) {
+        mcfNotInToday.push({ orderNumber, trackings, reason: groupByOrder.has(orderNumber)
+          ? '今回の通常購入データではひとことメモに CONSUMER- が無い' : '今回の通常購入データ（発送待ち）に無い' });
+        continue;
+      }
+      if (mcf.shippedMap && mcf.shippedMap.get(orderNumber)) {
+        mcfNotInToday.push({ orderNumber, trackings, reason: '発送完了報告済み（RMS にお荷物伝票番号あり）' });
+        continue;
+      }
+      const manual = reason => mcfManual.push({ orderNumber, trackings, reason });
+      if (o.destIds.length === 0) { manual('送付先IDが空のため送付先IDを取れません'); continue; }
+      if (o.destIds.length > 1) { manual(`送付先IDが複数あります（分割配送：${o.destIds.join(' / ')}）`); continue; }
+      if (m.nums.length > RAKUTEN_REPORT_MAX_PARCELS) { manual(`追跡番号が${m.nums.length}本あります（楽天の上限は1注文${RAKUTEN_REPORT_MAX_PARCELS}個まで）`); continue; }
+      const detailIds = (detailIdsMap && detailIdsMap.get(orderNumber)) || [];
+      if (detailIds.length > 1) { manual(`発送完了報告用DLデータに発送明細IDが2件以上あります（${detailIds.join(' / ')}）`); continue; }
+      if (!mcfTrkShipDateCheck(m.shipDate, '').ok) { manual(`発送日が無いか正しくありません（${m.shipDate || '空'}）`); continue; }
+      m.nums.forEach((num, i) => {
+        outRows.push([orderNumber, o.destIds[0], i === 0 && detailIds.length === 1 ? detailIds[0] : '',
+                      num, RAKUTEN_MCF_CARRIER_CODE[m.carrier], m.shipDate]);
+      });
+      if (m.nums.length > 1) multiParcelCount++;
+      mcfIncluded.push({ orderNumber, trackings });
+    }
+  }
+
   // STEP1がB2 CSVへ出したはずなのに伝票が無い注文＝出荷漏れ候補。
   // 母集団をSTEP1の出力条件（予定分・配送方法不明を除く）と揃えるため、
   // buildRakutenPickingData ＋ rakutenInvoiceCode で同じ絞り込みを掛ける。
@@ -8910,7 +9235,7 @@ function buildRakutenShippingReport(b2RakutenRows, rakutenGroups, today, detailI
   // matchedCount … 出力した行数（0ならファイルを作らない）／orderCount … 出力した注文数
   return { csv, matchedCount: outRows.length, orderCount: new Set(outRows.map(r => r[0])).size, multiParcelCount,
            multiDest, noDestId, multiParcel, tooManyParcels, multiDetailId,
-           invalidShipDate, unmatched, notShipped };
+           invalidShipDate, unmatched, notShipped, mcfIncluded, mcfNotInToday, mcfDouble, mcfManual };
 }
 
 // 楽天分の結果表示（警告一覧）。STEP2の結果エリアへ描画する。
@@ -8949,6 +9274,16 @@ function renderRakutenReportWarnings(container, rep) {
     `📦 楽天市場：STEP 1の出荷対象のうち、今回の発行済みデータに伝票が無い注文（出荷漏れの可能性）: ${rep.notShipped.length}件`,
     ['注文番号'],
     rep.notShipped.map(x => [x.orderNumber]), 'warn');
+  // mcftrk3：MCF の追跡番号は入っているが載せなかった注文（メルカリの mcftrk と同じ「見出し＋1注文1行」。0件なら出さない）
+  mcfS2LinesItem(container, 'rt-mcf-double', 'error',
+    `⛔ 楽天市場：MCF の追跡番号が入っている注文に、B2・クリックポストの伝票も出ています（二重発送の疑い）。MCF の追跡番号は発送完了報告ファイルに載せていません: ${(rep.mcfDouble || []).length}件`,
+    (rep.mcfDouble || []).map(x => `${x.orderNumber} → MCF：${x.trackings}`));
+  mcfS2LinesItem(container, 'rt-mcf-manual', 'error',
+    `⛔ 楽天市場：MCF の追跡番号が入っていますが、発送完了報告ファイルに載せられません（RMS で手入力してください）: ${(rep.mcfManual || []).length}件`,
+    (rep.mcfManual || []).map(x => `${x.orderNumber} → ${x.trackings}（${x.reason}）`));
+  mcfS2LinesItem(container, 'rt-mcf-notin', 'warn',
+    `📦 楽天市場：MCF の追跡番号が入っていますが、今回の通常購入データの MCF 分に無いため発送完了報告ファイルに載せていません（もう発送完了報告済みなら対応は要りません）: ${(rep.mcfNotInToday || []).length}件`,
+    (rep.mcfNotInToday || []).map(x => `${x.orderNumber} → ${x.trackings}（${x.reason}）`));
 }
 // ==== RAKUTEN SHIPPING REPORT (楽天市場 出荷通知) — END ====
 
@@ -9836,6 +10171,7 @@ function parseMercariFile(text) {
          !== ns(billing.pref + billing.city + billing.rest);
     const o = {
       orderNumber: id, orderType: og('order_type'),
+      purchaseDate: og('purchase_date'),   // mcftrk3：MCF の発送通知の遅れ（注文日から3日以上）に使う
       initialMethod: MERCARI_INITIAL_METHOD, shipMethodRaw: p0('shipping_method'),
       desiredDeliveryRaw, desiredDeliveryDate: desiredDeliveryDate || null, desiredTimeRaw,
       // お届け先は楽天の recipient と同じ形（クリックポスト用CSV は楽天と同じ道を通る）。
@@ -10053,7 +10389,7 @@ function renderMercariResults(parsed) {
       alerts: alertLine + multiDestLine + dtWarn,
       lines: o.lines,
       shipSelect, parcelSelect, shipExtra,
-      mcf: mcfRowHtml('mercari', o.orderNumber, mercariResolvedMethod(o)),
+      mcf: mcfRowHtml('mercari', o.orderNumber, mercariResolvedMethod(o), o.purchaseDate),
       bg: rowBg(o),
     });
   }).join('');
@@ -10070,6 +10406,7 @@ function renderMercariResults(parsed) {
     <h3>📋 発送方法の確認・変更（注文別明細）</h3>
     <div id="m-ship-head" class="result-item"></div>
     <div id="m-mcf-missing-slot"></div>
+    <div id="m-mcf-late-slot"></div>
     <div id="m-ship-dtwarn" class="result-item" style="display:none;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin-top:6px;"></div>
     <button type="button" id="m-ship-toggle" class="btn-aux" style="margin-top:6px;"></button>
     <div id="m-ship-redo" class="result-item" style="display:none;background:#fffbeb;border:1px solid #fcd34d;color:#92400e;margin:8px 0;">⚠ 出力後に配送方法・個口数を変更しました。B2取込CSVを作り直してください</div>
