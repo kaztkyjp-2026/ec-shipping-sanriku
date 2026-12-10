@@ -6902,10 +6902,12 @@ async function s2ConvertRun(auth) {
     }
     if (!rParsed && !allRakuten.length) {
       // mcftrk3：自社出荷分が無く MCF の追跡番号だけのとき。今日の通常購入データが無ければ作らない（報告済みの注文かもしれないため赤にしない）
+      // mcfquiet2（2026-12-10）：並べるのは追跡番号を作業日に入れた注文だけ（前の日までに入れた分は報告済みとみなす。0件なら出さない）
+      const rkNofile = rkMcfTracked.filter(x => mcfNotInTodayLoud(x, essWorkStamp().date));
       mcfS2LinesItem(s2Results, 's2-rk-mcf-nofile', 'warn',
-        `📦 楽天市場：MCF の追跡番号が入った注文が${rkMcfTracked.length}件ありますが、今日の楽天市場の通常購入データ（STEP 1）が無いため、`
+        `📦 楽天市場：MCF の追跡番号が入った注文が${rkNofile.length}件ありますが、今日の楽天市場の通常購入データ（STEP 1）が無いため、`
         + '発送完了報告ファイルは作っていません。まだ発送完了報告していない注文があれば、STEP 1 で楽天市場のCSVを読み込んでから作り直してください',
-        rkMcfTracked.map(x => `${x.orderNumber} → ${mcfTrkShort(x)}`));
+        rkNofile.map(x => `${x.orderNumber} → ${mcfTrkShort(x)}`));
     } else if (!rParsed) {
       s2Incomplete = true;
       s2Results.appendChild(s2ReloadErrorItem('s2-rakuten-result',
@@ -6999,10 +7001,12 @@ async function s2ConvertRun(auth) {
     }
     if (!mFile && !allMercari.length) {
       // mcftrk：自社出荷分が無く MCF の追跡番号だけのとき。今日の注文データが無ければ作らない（通知済みの注文かもしれないため赤にしない）
+      // mcfquiet2（2026-12-10）：並べるのは追跡番号を作業日に入れた注文だけ（前の日までに入れた分は通知済みとみなす。0件なら出さない）
+      const mNofile = mcfTracked.filter(x => mcfNotInTodayLoud(x, essWorkStamp().date));
       mcfS2LinesItem(s2Results, 's2-mcf-nofile', 'warn',
-        `📦 メルカリShops：MCF の追跡番号が入った注文が${mcfTracked.length}件ありますが、今日のメルカリShopsの注文データ（STEP 1）が無いため、`
+        `📦 メルカリShops：MCF の追跡番号が入った注文が${mNofile.length}件ありますが、今日のメルカリShopsの注文データ（STEP 1）が無いため、`
         + '一括発送通知は作っていません。まだ発送通知していない注文があれば、STEP 1 でメルカリShopsの注文データを読み込んでから作り直してください',
-        mcfTracked.map(x => `${x.orderNumber} → ${mcfTrkShort(x)}`));
+        mNofile.map(x => `${x.orderNumber} → ${mcfTrkShort(x)}`));
     } else if (!mFile) {
       s2Incomplete = true;
       s2Results.appendChild(s2ReloadErrorItem('s2-mercari-result',
