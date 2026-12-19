@@ -1724,11 +1724,22 @@ function enrichPickingItems(records) {
 // SKU→サムネイルHTML（Amazon／楽天市場のピッキングリスト共通ヘルパー）。
 // 画像URLは skuImageMap から引き、無ければ「画像なし」プレースホルダ。
 // 表示側の文書に .thumb / .thumb.no-img のCSSが必要。
-function thumbInner(sku) {
+// pairKey（楽天だけ。rakutenImgPairKey）：あれば先にこのキーで引き、無ければ今までどおり sku で引く（rkimgkey）。
+// 他のモールは pairKey を渡さない＝今までと同じ。
+function thumbInner(sku, pairKey) {
   const e = s => String(s == null ? '' : s)
     .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-  const url = (sku && skuImageMap[sku]) ? String(skuImageMap[sku]) : '';
+  const url = (pairKey && skuImageMap[pairKey]) ? String(skuImageMap[pairKey])
+            : (sku && skuImageMap[sku]) ? String(skuImageMap[sku]) : '';
   return url ? `<img class="thumb" src="${e(url)}" alt="">` : `<span class="thumb no-img">画像なし</span>`;
+}
+// 楽天の画像の組のキー「商品管理番号#SKU管理番号」（rkimgkey。照合表 D_楽天 の mall_id と同じ形）。
+// RMS では1つの SKU管理番号 を中身の違う複数の商品ページで使い回すことがあり、SKU管理番号 だけでは画像を決められない。
+// 商品のまとめ方（buildRakutenPickingData の lineKey）と同じく商品管理番号まで含めて引く。
+// 値はツールが読み込み時に使う値そのまま（parseRakutenCsv：前後の空白を除く。sku は SKU管理番号、空なら商品管理番号）。
+// 商品管理番号が無い行は '' を返す＝今までどおり sku だけで引く。
+function rakutenImgPairKey(l) {
+  return (l && l.itemMgmtNo) ? `${l.itemMgmtNo}#${l.sku || ''}` : '';
 }
 
 // ============================================================
@@ -2309,7 +2320,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     ${totalHead('商品名（SKU管理番号）')}
     <tbody>${rPickTotal.map(t => {
       const parcels = rakutenKeyParcels.has(t.clusterKey) ? rakutenKeyParcels.get(t.clusterKey) : t.orderCount;
-      return `<tr><td class="thumb-cell">${thumbInner(t.sku)}</td><td class="num">${esc(t.num)}</td><td class="${qtyCellCls(t.totalQty, parcels)}">${esc(t.totalQty)}</td><td class="cnt">${cntInner(parcels, t.orderCount)}</td><td class="name">${rakutenNameCell(t.name, t.skuInfo, t.sku)}${t.dupWarning ? RAKUTEN_DUP_BADGE : ''}${rakutenShipBadges(t.clusterKey)}</td></tr>`;
+      return `<tr><td class="thumb-cell">${thumbInner(t.sku, rakutenImgPairKey(t))}</td><td class="num">${esc(t.num)}</td><td class="${qtyCellCls(t.totalQty, parcels)}">${esc(t.totalQty)}</td><td class="cnt">${cntInner(parcels, t.orderCount)}</td><td class="name">${rakutenNameCell(t.name, t.skuInfo, t.sku)}${t.dupWarning ? RAKUTEN_DUP_BADGE : ''}${rakutenShipBadges(t.clusterKey)}</td></tr>`;
     }).join('')}${multiGroupRows(seq.rakutenGroups, rakutenSetBadges)}</tbody>
   </table>${skipNote(rSkip, rMcf)}
   ${mallEnd('楽天市場', rPick)}`;
@@ -2423,7 +2434,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   ${band(mallHead('梱包・発送明細', '楽天市場', rakutenBandName, rOrders))}
   <div class="detail-cols">${(rakuten.orders || []).map(o => {
     const rows = o.lines.map(l =>
-      `<tr><td class="thumb-cell">${thumbInner(l.sku)}</td><td class="num">${esc(l.num)}</td><td class="qty">${esc(l.quantity)}</td><td class="name">${esc(l.name)}${l.skuInfo ? ` <span class="skuinfo">${esc(l.skuInfo)}</span>` : ''}</td></tr>`
+      `<tr><td class="thumb-cell">${thumbInner(l.sku, rakutenImgPairKey(l))}</td><td class="num">${esc(l.num)}</td><td class="qty">${esc(l.quantity)}</td><td class="name">${esc(l.name)}${l.skuInfo ? ` <span class="skuinfo">${esc(l.skuInfo)}</span>` : ''}</td></tr>`
     ).join('');
     // 配送方法はプルダウン選択を反映した確定値（rakutenResolvedMethod）を Amazon と同じ表記で印字する。
     // 選択肢のどれでもない（不明）ときは今までどおり黒枠に生の配送方法。本日出荷しないは赤い札。2個口以上は「N個口」の印も出す。
@@ -7168,8 +7179,9 @@ const shipListSubLine = (skuInfo, sku) => {
 };
 // it：{ orderId, storeLabel, badges, alerts, lines:[{ sku, num, quantity, name, skuInfo }], shipSelect, parcelSelect, shipExtra, mcf, bg }
 //   badges・alerts・shipSelect・parcelSelect・shipExtra・mcf は組み立て済みの HTML（mcf＝CONSUMER- 番号の欄。mcfRowHtml。mcfopt）
+//   imgPairKey＝真なら画像を楽天の組のキー（rakutenImgPairKey）でも引く。楽天の一覧だけが渡す（rkimgkey）
 function shipListOrderHtml(it) {
-  const lines = it.lines.map(l => `<div class="sl-line">${thumbInner(l.sku)}<span class="sl-num">${esc(l.num)}</span>`
+  const lines = it.lines.map(l => `<div class="sl-line">${thumbInner(l.sku, it.imgPairKey ? rakutenImgPairKey(l) : '')}<span class="sl-num">${esc(l.num)}</span>`
     + `<span class="sl-qty">×${esc(l.quantity)}</span><div class="sl-name">${esc(l.name)}${shipListSubLine(l.skuInfo, l.sku)}</div></div>`).join('');
   return `<tbody class="sl-order" data-order="${esc(it.orderId)}" style="background:${it.bg};">
       <tr class="sl-head"><td><span class="sl-store">${esc(it.storeLabel)}</span><span class="sl-oid">${esc(it.orderId)}</span>${it.badges}</td></tr>
@@ -8824,7 +8836,7 @@ function renderRakutenResults(parsed) {
       storeLabel: `楽天市場（${rakutenStoreDisplayName(RAKUTEN_STORE_CODES.join('／'))}）`,
       badges: shipListParcelHint(qtySum(o)) + badge,
       alerts: alertLine + dtWarn,
-      lines: o.lines,
+      lines: o.lines, imgPairKey: true,   // rkimgkey：画像は 商品管理番号#SKU管理番号 を先に引く
       shipSelect, parcelSelect, shipExtra,
       mcf: mcfRowHtml('rakuten', o.orderNumber, rakutenResolvedMethod(o)),
       bg: rowBg(o),

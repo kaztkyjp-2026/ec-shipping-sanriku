@@ -1446,6 +1446,7 @@
     <h3>商品画像をピッキングリストに出したい</h3>
     <div class="faq-answer">
       ［B2取込CSVを作る］のあと（楽天は①の読み込み後）、補助表示の［🖼 画像URL登録一覧を表示］から SKU ごとに画像URL を入力できます。入力内容は「現在のマッピング（sku-images.json 貼り付け用）」に JSON で出るので、［JSONをコピー］で写して <code>sku-images.json</code> に貼り付け、commit・push してください。<code>sku-images.json</code> の編集画面は下のリンクから開けます。
+      楽天で1つの SKU管理番号を複数の商品ページで使い回しているときは、<code>商品管理番号#SKU管理番号</code> のキーで登録すると、そのページの注文にだけその画像が出ます（楽天は先にこのキーで引き、無ければ SKU管理番号で引きます。画像URL登録一覧の欄は SKU管理番号のままなので、このキーは <code>sku-images.json</code> に直接書きます）。
     </div>
 
   </div>
