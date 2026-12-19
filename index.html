@@ -10766,8 +10766,9 @@ function mcfS2LinesItem(container, id, kind, headText, lines) {
 // 1行＝1注文番号（1商品）。同じカート番号の行は同梱の1件（送り状1枚）にまとめる。お客様管理番号は qoo10-{カート番号}。
 // 原則：楽天・ヤフショ・メルカリと同じ規則・同じ見た目（迷ったらメルカリと同じ）。配送方法の値も楽天と同じ文字列を使う。
 // 列は列名で参照する（列番号を使わない）。必須列が無いファイルは黙って0件にせずエラーで止める。
-// 発送方法の初期値は全件ネコポス（メルカリと同じ。Qoo10 のデータに配送方法の区別が無いため）。
-// MCF の注文（配送方法 一般配送(追跡-X)）は扱わない（出荷対象から除外して警告）。
+// 発送方法の初期値はネコポス（メルカリと同じ。Qoo10 のデータに配送方法の区別が無いため）。
+// MCF の注文（配送方法 一般配送(追跡-X)）は、カートの全行が追跡-X なら出荷対象に入れ、初期値を「MCF で出荷」にする（q10mcf。
+// 他のモールの「MCF で出荷」と同じ扱い）。同じカートに追跡-X と他の配送方法が混ざるときは、追跡-X の行を今までどおり除外して警告。
 // ============================================================
 const QOO10_NEKOPOS   = RAKUTEN_NEKOPOS;     // 'ネコポス'
 const QOO10_COMPACT   = RAKUTEN_COMPACT;     // '宅急便コンパクト'
@@ -10778,12 +10779,13 @@ const QOO10_CLICKPOST = RAKUTEN_CLICKPOST;   // 'クリックポスト'
 const QOO10_MCF       = RAKUTEN_MCF;         // 'MCF出荷'（表示名「MCF で出荷」）
 const QOO10_METHOD_OPTIONS = RAKUTEN_METHOD_OPTIONS;   // 一覧の7択（楽天と同じ並び・同じ表示名）
 const QOO10_UNKNOWN_OPTION = RAKUTEN_UNKNOWN_OPTION;   // 判定値が不明のカートにだけ先頭に出す（Qoo10 は初期値が常にネコポスのため通常は出ない）
-const QOO10_INITIAL_METHOD = QOO10_NEKOPOS;            // 発送方法の初期値（全件）
+const QOO10_INITIAL_METHOD = QOO10_NEKOPOS;            // 発送方法の初期値（MCF のカート以外）
 // 出荷対象のホワイトリスト（値は1か所にまとめる）。知らない値は除外側に倒し、警告に値をそのまま出す。
 // ※ 2026-11-13 時点で、配送要請の状態の実物は未確認（注文が無いため。列と値の形は配送完了の注文で確認）。
 //   配送状態の値は配送管理の画面の区分（新規注文・配送準備・配送遅延）と「配送要請」。本物の注文で確かめる
 const QOO10_SHIP_STATES = ['新規注文', '配送準備', '配送遅延', '配送要請'];
 const QOO10_SHIP_METHOD_SELF = '一般配送(追跡-O)';   // 配送方法（前後の空白を除いて比べる。実物は末尾に半角空白）。MCF は 一般配送(追跡-X)
+const QOO10_SHIP_METHOD_MCF  = '一般配送(追跡-X)';   // MCF の注文の配送方法（q10mcf：カートの全行がこれなら出荷対象・初期値「MCF で出荷」）
 const QOO10_COUNTRIES = ['Japan', 'JP', ''];        // 国家（空も国内とみなす）
 const QOO10_TRACKING_EMPTY = ['', '.'];             // 送り状番号が「未入力」とみなす値（実物の MCF の完了分は '.'）
 // 判定に使う列（これがあれば Qoo10 の配送管理ファイルとみなす）と必須列（無ければエラーで止める）
@@ -10880,6 +10882,18 @@ function parseQoo10File(text) {
   const notPaid = [], otherState = [], otherMethod = [], shipped = [], overseas = [], badRow = [];
   const fileCarts = new Set(), excludedReason = new Map();
   const cartSeq = [], cartRows = new Map(), cartExcluded = new Map();
+  // q10mcf：カートごとの配送方法。全行が 一般配送(追跡-X) のカートだけを MCF のカートとして通す
+  // （追跡-O などと混ざるカートの追跡-X の行は、今までどおり配送方法で除外する）
+  const cartMethods = new Map();
+  t.rows.forEach(row => {
+    const g = n => qoo10Gc(t, row, n);
+    if (row.every(c => String(c == null ? '' : c).trim() === '')) return;
+    const orderNo = g('注文番号'), cart = g('カート番号');
+    if (!orderNo || !cart) return;
+    if (!cartMethods.has(cart)) cartMethods.set(cart, new Set());
+    cartMethods.get(cart).add(g('配送方法'));
+  });
+  const isMcfCart = cart => { const s = cartMethods.get(cart); return !!s && s.size === 1 && s.has(QOO10_SHIP_METHOD_MCF); };
   t.rows.forEach((row, i) => {
     const g = n => qoo10Gc(t, row, n);
     if (row.every(c => String(c == null ? '' : c).trim() === '')) return;   // 空行
@@ -10888,11 +10902,12 @@ function parseQoo10File(text) {
     fileCarts.add(cart);
     const base = { orderNo, cart, productName };
     let reason = null;
-    // ホワイトリスト：入金済み・対象の配送状態・一般配送(追跡-O)・送り状番号なし・国内 だけを通す（上から順に見て最初に当たった理由を出す）
+    // ホワイトリスト：入金済み・対象の配送状態・一般配送(追跡-O)（または全行が 一般配送(追跡-X) のカート）・送り状番号なし・国内
+    // だけを通す（上から順に見て最初に当たった理由を出す）
     if (g('入金日') === '') { notPaid.push(base); reason = '入金待ち'; }
     else if (!QOO10_SHIP_STATES.includes(g('配送状態'))) {
       otherState.push({ ...base, value: g('配送状態') }); reason = `配送状態（${g('配送状態') || '空'}）`;
-    } else if (g('配送方法') !== QOO10_SHIP_METHOD_SELF) {
+    } else if (g('配送方法') !== QOO10_SHIP_METHOD_SELF && !(g('配送方法') === QOO10_SHIP_METHOD_MCF && isMcfCart(cart))) {
       otherMethod.push({ ...base, value: g('配送方法') }); reason = `配送方法（${g('配送方法') || '空'}）`;
     } else if (!QOO10_TRACKING_EMPTY.includes(g('送り状番号'))) {
       shipped.push({ ...base, carrier: g('配送会社'), tracking: g('送り状番号') }); reason = '出荷済み（送り状番号あり）';
@@ -10939,7 +10954,8 @@ function parseQoo10File(text) {
     const split = qoo10SplitAddress(p0('住所'));
     const o = {
       orderNumber: id, cartNo: cart, orderNos,
-      initialMethod: QOO10_INITIAL_METHOD, shipMethodRaw: p0('配送方法'),
+      // q10mcf：MCF のカート（全行が 一般配送(追跡-X)）は初期値「MCF で出荷」（一覧で他の方法に変えられる）
+      initialMethod: isMcfCart(cart) ? QOO10_MCF : QOO10_INITIAL_METHOD, shipMethodRaw: p0('配送方法'),
       desiredDeliveryRaw, desiredDeliveryDate: desiredDeliveryDate || null, desiredTimeRaw: '',
       // お届け先は楽天の recipient と同じ形（クリックポスト用CSV は楽天と同じ道を通る）。
       // 氏名は1つの欄（受取人名）のため lastName に全体を入れ firstName は空。郵便番号は postal1 に全体（アポストロフィは外してある）。
@@ -11073,7 +11089,7 @@ function renderQoo10Results(parsed) {
     `⚠ 配送状態が「${QOO10_SHIP_STATES.join('」「')}」以外のため除外（手動で確認してください）: ${parsed.otherState.length}件`,
     ['注文番号', 'カート番号', '配送状態', '商品名'], parsed.otherState.map(x => [x.orderNo, x.cart, x.value || '（空）', x.productName]), 'error');
   renderRakutenWarningSection(qResults, 'q-warn-method',
-    `⚠ 配送方法が「${QOO10_SHIP_METHOD_SELF}」以外のため除外（MCF の注文は 一般配送(追跡-X)。このツールでは扱いません）: ${parsed.otherMethod.length}件`,
+    `⚠ 配送方法が「${QOO10_SHIP_METHOD_SELF}」以外のため除外（「${QOO10_SHIP_METHOD_MCF}」（MCF）は、同じカートに他の配送方法が混ざるときだけ除外。手動で確認してください）: ${parsed.otherMethod.length}件`,
     ['注文番号', 'カート番号', '配送方法', '商品名'], parsed.otherMethod.map(x => [x.orderNo, x.cart, x.value || '（空）', x.productName]), 'warn');
   renderRakutenWarningSection(qResults, 'q-warn-overseas',
     `⚠ 国家が日本以外のため除外（手動対応してください）: ${parsed.overseas.length}件`,
