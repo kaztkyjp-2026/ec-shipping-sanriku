@@ -631,7 +631,11 @@
       <a href="https://docs.google.com/forms/d/e/1FAIpQLSdeymUyCmegcPe6v2r4eOmVLpl-8I2j2rjXoO_uYbWxo1DYMQ/viewform" target="_blank">お問い合わせフォーム</a>
     </div>
     <div style="font-size:11px;color:#bbb;margin-bottom:10px;">© 2026 ec-tools-jp / <a href="https://github.com/kaztkyjp-2026/ec-shipping-sanriku/blob/main/LICENSE" target="_blank" style="color:#bbb;">MIT License</a></div>
+    <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;">
     <div id="build-line" style="font-size:11px;color:#bbb;">Build: 2026-12-19 05d923f</div>
+    <div id="img-load-line" style="font-size:11px;color:#888;"></div>
+    <div id="img-load-warn" style="font-size:11px;color:#b91c1c;font-weight:bold;display:none;"></div>
+    </div>
     <details>
       <summary>免責事項</summary>
       <div class="disclaimer-text">
@@ -2559,6 +2563,19 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     prevHas = prevHas || has;
   }
 
+  // 帳票の Build 行（imgguard）：@page の左下の余白ボックスに Build と「画像一覧 N件（HH:MM 読込）」、
+  // 読めなかったときは下中央に赤で警告。余白ボックスなので本文の組み（改頁・段組み）は変わらない
+  const cssStr = s => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ') + '"';
+  const imgStat = skuImageStatText();
+  const buildBox = `
+    @bottom-left { content: ${cssStr(['Build: ' + essBuildLabel(), imgStat.line].filter(Boolean).join('　'))};
+                   font-family: "Hiragino Kaku Gothic ProN","Hiragino Sans","Meiryo",sans-serif;
+                   font-size: 7.5pt; color: #555; vertical-align: middle; }`
+    + (imgStat.warn ? `
+    @bottom-center { content: ${cssStr(imgStat.warn)};
+                     font-family: "Hiragino Kaku Gothic ProN","Hiragino Sans","Meiryo",sans-serif;
+                     font-size: 8pt; font-weight: bold; color: #b91c1c; vertical-align: middle; }` : '');
+
   return `<!DOCTYPE html>
 <html lang="ja"><head><meta charset="UTF-8">
 <title>ピッキングリスト${suf}</title>
@@ -2573,12 +2590,12 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     @bottom-right { content: counter(page) " / " counter(pages);
                     font-family: "Hiragino Kaku Gothic ProN","Hiragino Sans","Meiryo",sans-serif;
                     font-size: 15pt; font-weight: bold; font-variant-numeric: tabular-nums;
-                    letter-spacing: .02em; color: #000; } }
+                    letter-spacing: .02em; color: #000; }${buildBox} }
   @page landscapePage { size: A4 landscape; margin: 15mm;
     @bottom-right { content: counter(page) " / " counter(pages);
                     font-family: "Hiragino Kaku Gothic ProN","Hiragino Sans","Meiryo",sans-serif;
                     font-size: 15pt; font-weight: bold; font-variant-numeric: tabular-nums;
-                    letter-spacing: .02em; color: #000; } }
+                    letter-spacing: .02em; color: #000; }${buildBox} }
 
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
@@ -2843,7 +2860,9 @@ function renderCombinedPickingButton(amazon, rakuten, load, yahoo, mercari, qoo1
   btn.textContent = `📋 ピッキングリスト＋梱包・発送明細を印刷（${orders}注文）`;
   // 行番号・識別子は帳票と画面の一覧で同じ結果を使う
   const seq = buildMultiGroups(amazon, rakuten, yahoo, mercari, qoo10);
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', async () => {
+    // 帳票を作る直前に sku-images.json を読み直す（imgguard。読めなくても印刷は止めない）
+    await loadSkuImages();
     const dateNum = ((document.getElementById('s1-shipDate') || {}).value || '').replace(/-/g, '');
     printHtmlDocument(renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, qoo10),
                       'ピッキングリスト' + (dateNum ? '_' + dateNum : ''));
@@ -5227,19 +5246,78 @@ let s1Qoo10Parsed = null;
 // ※JSONファイル自体はブラウザからは書けないため、UIは「次にJSONへ手動反映するための下書き」を
 //   作るだけ（コピー→手動でjson更新→push運用）。
 // ============================================================
-let skuImageMap = {};              // { sku: url }
+let skuImageMap = {};              // { sku: url }（帳票・画面が引く中身＝skuImageBase に skuImageLocal を重ねたもの）
+// imgguard（2026-12-20）：開きっぱなしのタブで、後から足した画像が出ない事故の対策。
+// 印刷ボタン・STEP 1 の変換のたびに sku-images.json を読み直す（loadSkuImages。1回の fetch）。
+let skuImageBase = {};             // 最後に読めた sku-images.json の中身
+const skuImageLocal = {};          // 画像URL登録一覧でその場で入れた値（'' ＝空にした＝そのキーを消す）。読み直した中身の上に重ねる
+// 読み込みの状態。count・at は最後に読めたときのキー数・時刻（一度も読めていなければ at は null）。ok は直近の読み込みの成否
+let skuImageStat = { ok: null, count: 0, at: null };
 
+// 読み込み・読み直し。読めたら skuImageBase を差し替え、その場の入力を重ねて skuImageMap を作り直す。
+// 読めなければ（404・ネットワーク・中身が JSON の連想配列でない）手元の skuImageMap をそのまま使い、警告を出す。
+// 戻り値：読めたら true。
 async function loadSkuImages() {
+  let data = null;
   try {
     const res = await fetch(ASSET_BASE + 'sku-images.json', { cache: 'no-store' });
     if (res.ok) {
-      const data = await res.json();
-      if (data && typeof data === 'object' && !Array.isArray(data)) skuImageMap = data;
+      const d = await res.json();
+      if (d && typeof d === 'object' && !Array.isArray(d)) data = d;
     }
   } catch (_) {
-    // 存在しない/読み込み失敗（file://等）はエラーにせず空マップのまま＝画像なしで通常動作。
+    // 存在しない/読み込み失敗（file://等）は止めずに手元の中身のまま動く（警告だけ出す）
   }
+  if (data) {
+    skuImageBase = data;
+    const m = Object.assign({}, data);
+    for (const k of Object.keys(skuImageLocal)) {
+      if (skuImageLocal[k]) m[k] = skuImageLocal[k]; else delete m[k];
+    }
+    skuImageMap = m;
+    skuImageStat = { ok: true, count: Object.keys(data).length, at: new Date() };
+  } else {
+    skuImageStat = { ok: false, count: skuImageStat.count, at: skuImageStat.at };
+  }
+  renderSkuImageStat();
   refreshSkuImageUI();
+  return !!data;
+}
+
+// 読み込みの状態の文言。line＝「画像一覧 N件（HH:MM 読込）」（一度も読めていなければ ''）、
+// warn＝読めなかったときの警告（読めていれば ''）。画面の Build 表示の隣と、帳票の Build 行の隣に同じものを出す
+function skuImageStatText() {
+  const hm = d => String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+  const st = skuImageStat;
+  const line = st.at ? `画像一覧 ${st.count}件（${hm(st.at)} 読込）` : '';
+  let warn = '';
+  if (st.ok === false) {
+    warn = st.at ? `⚠ 画像一覧を読み込めませんでした（前回 ${hm(st.at)} の ${st.count}件で表示中）`
+                 : `⚠ 画像一覧を読み込めませんでした（読み込めた一覧なし・${Object.keys(skuImageMap).length}件で表示中）`;
+  }
+  return { line, warn };
+}
+
+// 2つの画像一覧の中身が同じか（キーの並びは見ない）
+function skuImageSame(a, b) {
+  const ka = Object.keys(a || {}), kb = Object.keys(b || {});
+  return ka.length === kb.length && ka.every(k => Object.prototype.hasOwnProperty.call(b, k) && a[k] === b[k]);
+}
+// 読み直しで中身が変わったとき、ファイルの読み込み時に描いた発送方法の一覧（サムネ）を描き直す。
+// Amazon の一覧は変換（s1ConvertRun）が描き直すので、ここでは楽天・ヤフショ・メルカリ・Qoo10 だけ（mcfRefreshViews と同じ呼び方）
+function skuImageRefreshViews() {
+  if (s1RakutenParsed) rRefreshView();
+  if (s1YahooParsed) yRefreshView();
+  if (s1MercariParsed) mRefreshView();
+  if (s1Qoo10Parsed) qRefreshView();
+}
+
+function renderSkuImageStat() {
+  const t = skuImageStatText();
+  const lineEl = document.getElementById('img-load-line');
+  const warnEl = document.getElementById('img-load-warn');
+  if (lineEl) lineEl.textContent = t.line;
+  if (warnEl) { warnEl.textContent = t.warn; warnEl.style.display = t.warn ? '' : 'none'; }
 }
 
 // JSON下書きテキストエリアを現在のマップ状態で再描画（一覧が未生成のときは no-op）。
@@ -5489,6 +5567,10 @@ s1Convert.addEventListener('click', async () => {
   // 未ログインならここで（同期的に）ログイン画面を出し、トークンを待ってから続ける
   const auth = essPreAuth();
   try {
+    // 画面の一覧（サムネ）を描く前に sku-images.json を読み直す（imgguard。読めなくても変換は止めない）
+    const imgBefore = skuImageMap;
+    await loadSkuImages();
+    if (!skuImageSame(imgBefore, skuImageMap)) skuImageRefreshViews();
     await s1ConvertRun(auth);
   } finally {
     // 途中の return（B2行が無い等）でも必ず戻す
@@ -7629,6 +7711,7 @@ function renderImageRegisterSection(pickingData, container, wrapId) {
       const sku = tr.getAttribute('data-sku');
       const v = inp.value.trim();
       if (v) skuImageMap[sku] = v; else delete skuImageMap[sku];
+      skuImageLocal[sku] = v;   // 読み直しても消えないように控える（'' ＝消す）
       refreshSkuImageUI();
       const cell = tr.querySelector('.ir-prev-cell');
       cell.innerHTML = v
