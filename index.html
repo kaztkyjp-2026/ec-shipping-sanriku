@@ -2693,8 +2693,15 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   .head-row { flex-wrap:wrap; row-gap:1mm; }
   .head-row h1 { white-space:nowrap; }
   .head-row .summary { margin-left:auto; }
-  /* 同じ行に収めるぶん下線は短くする（記入幅としては十分。字は小さくしない） */
-  .head-row .staff-line { width:50mm; }
+  /* 同じ行に収めるぶん下線は短くする（記入幅としては十分。字は小さくしない）。
+     作業時間欄を右隣に足したため 50mm → 35mm（2026-12-20 worktime） */
+  .head-row .staff-line { width:35mm; }
+  /* 担当者欄・作業時間欄（ピッキングリストの1ページ目だけ）。2つを右側にまとめ、h1 と同じ行に収まらない日は
+     2つ一緒に見出しの下の行へ右寄せで回る（.head-row の flex-wrap。字は小さくしない） */
+  .head-fields { display:flex; align-items:flex-end; gap:5mm; margin-left:auto; white-space:nowrap; }
+  .work-field  { font-size:11pt; }
+  /* 作業時間の時・分の手書き欄。手で2桁が書ける幅 */
+  .time-line   { display:inline-block; width:8.5mm; border-bottom:1px solid #333; vertical-align:bottom; }
 
   /* 配送方法別内訳（表＋注記）の箱。ページに収まらないときだけ表の直前で改ページする。
      flex の箱では break-inside が効かないため block の箱にする。収まるときは同じページに出す。 */
@@ -2802,7 +2809,10 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     <div class="sheet-head">
       <div class="head-row">
         <h1>📦 ピッキングリスト${sufDisp}</h1>
-        <div class="staff-field">担当者：<span class="staff-line"></span></div>
+        <div class="head-fields">
+          <div class="staff-field">担当者：<span class="staff-line"></span></div>
+          <div class="work-field">作業時間：<span class="time-line"></span>:<span class="time-line"></span> 〜 <span class="time-line"></span>:<span class="time-line"></span></div>
+        </div>
       </div>
     </div>
 ${totalHtml}${summaryBlock}
