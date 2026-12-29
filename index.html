@@ -1755,7 +1755,8 @@ function rakutenImgPairKey(l) {
 //   1) 商品別合計   … A4縦・1段（@page portraitPage）。棚を回る用。
 //   2) 梱包・発送明細 … A4横・2段組み（@page landscapePage）。詰め・照合用。
 // 用紙の向きと段組みを変えているのは、2つの帳票がよく似ていて現場が取り違えるため。
-// 表そのものはモール別に分けたまま（SKU体系が異なるため統合しない）。
+// 商品別集計は全モールで1つの表（社内SKU が同じ行をまとめる。pmerge 2026-12-29）。梱包・発送明細はモール別のまま。
+// 「前の形（モール別）で印刷する」にチェックを入れたとき・対応表を読めないときは、商品別集計もモール別に出す。
 // G番号は Amazon=A-NNN／楽天市場=R-NNN／ヤフショ=Y-NNN／メルカリ=M-NNN／Qoo10=Q-NNN で名前空間を分ける（採番ロジックは各モール側のまま。
 // ヤフショ・メルカリ・Qoo10 は楽天の採番（buildRakutenPickingData）を接頭辞 Y-・M-・Q- で使う）。
 // ============================================================
@@ -1939,7 +1940,10 @@ function buildMultiGroups(amazon, rakuten, yahoo, mercari, qoo10) {
 // 帳票には常に Amazon・楽天市場・ヤフショ・メルカリ・Qoo10 の5モールを出す（Kaz 確定 2026-10-29。ヤフショは 2026-11-10、メルカリは 2026-11-11、
 // Qoo10 は 2026-11-13）。読込済みで0件なら「注文：0件」、未読込なら「未読込」の黒帯と終わりの線だけを出す（表は出さない）。
 // 配送方法別内訳も常に5モールの列を出す。
-function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, qoo10) {
+//   uskuMap … 商品の対応表（skuUskuMap。出品のキー → 社内SKU）。渡すと商品別集計を全モールで1つの表にまとめる（pmerge 2026-12-29）。
+//             省略・null なら前の形（モールごとの黒帯と表）で、帳票は pmerge の前とバイト単位で同じ。
+//             梱包・発送明細・配送方法別内訳・G番号・識別子（複-NN）は、どちらの形でも同じ。
+function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, qoo10, uskuMap = null) {
   const aLoaded = load ? load.amazon.loaded.length > 0 : !!amazon;
   const rLoaded = load ? load.rakuten === 'complete' : !!rakuten;
   const yLoaded = load ? load.yahoo === 'complete' : !!yahoo;
@@ -2566,6 +2570,113 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
     prevHas = prevHas || has;
   }
 
+  // ---- 商品別集計（全モールで1つの表。pmerge 2026-12-29） ----
+  // 社内SKU（対応表の値）が同じ行だけを1行にまとめる。引けない行はまとめない（商品名・画像・SKU の似方では推測しない）。
+  // 行の材料は前の形と同じ物（*PickTotal・*KeyParcels・*ShipBadges）を使い、数え方を分けない。
+  let mergedCss = '';
+  if (uskuMap) {
+    const usku = k => (k && Object.prototype.hasOwnProperty.call(uskuMap, k)) ? uskuMap[k] : '';
+    const lower = v => String(v == null ? '' : v).toLowerCase();
+    // 明細 → 対応表のキー（'' ＝引かない）
+    const keyA = l => l.sku ? 'A:' + l.sku : '';
+    const keyR = l => (l.itemMgmtNo && l.sku && !l.skuMissing) ? `R:${lower(l.itemMgmtNo)}#${lower(l.sku)}` : '';
+    const keyY = l => l.sku ? 'Y:' + lower(l.sku) : '';
+    const keyM = l => l.sku ? 'M:' + l.sku : '';
+    const keyQ = l => (l.imgAltKey && !l.imgAltKey.includes(':')) ? 'Q:' + l.imgAltKey : '';   // オプションコードのある明細は引かない
+    // クラスタ → 社内SKU。クラスタの明細が全部同じ社内SKU に引けたときだけ返す（1つでも引けない・違うなら ''）
+    const uskuByCluster = (orders, clusterOf, keyOf) => {
+      const m = new Map();
+      for (const o of orders) {
+        if ((o.lines || []).length !== 1) continue;
+        const k = clusterOf(o.lines[0]), u = usku(keyOf(o.lines[0]));
+        m.set(k, m.has(k) && m.get(k) !== u ? '' : u);
+      }
+      return m;
+    };
+    // 印の1つずつ（またがる行ではモール名を前に付けるため、まとめた文字列ではなく配列で持つ）
+    const amazonBadgeList = sku => {
+      const ms = amazonSkuMethods.get(sku), bs = amazonSkuBackorder.get(sku);
+      return [AMAZON_COMPACT, AMAZON_CLICKPOST, AMAZON_TAKKYUBIN, AMAZON_NONE].filter(m => ms && ms.has(m)).map(amazonSkuBadge)
+        .concat(bs ? Array.from(bs).sort().map(backorderDateTag) : []);
+    };
+    const methodBadgeList = set => set ? RAKUTEN_BADGE_ORDER.filter(m => set.has(m)).map(m => rakutenMethodBadge(m)) : [];
+    const otherRows = (mall, totals, orders, keyOf, parcelMap, methodMap, thumbOf) => {
+      const us = uskuByCluster(orders, rakutenClusterKey, keyOf);
+      return totals.map(t => ({ mall, num: t.num, usku: us.get(t.clusterKey) || '', totalQty: t.totalQty, orderCount: t.orderCount,
+        parcels: parcelMap.has(t.clusterKey) ? parcelMap.get(t.clusterKey) : t.orderCount,
+        thumb: thumbOf(t), name: rakutenNameCell(t.name, t.skuInfo, t.sku),
+        badges: [...(t.dupWarning ? [RAKUTEN_DUP_BADGE] : []), ...methodBadgeList(methodMap.get(t.clusterKey))] }));
+    };
+    const aUs = uskuByCluster(aPickOrders, l => l.sku, keyA);
+    const items = [
+      ...aPickTotal.map(t => ({ mall: 'Amazon', num: t.num, usku: aUs.get(t.sku) || '', totalQty: t.totalQty, orderCount: t.orderCount,
+        parcels: amazonSkuParcels.has(t.sku) ? amazonSkuParcels.get(t.sku) : t.orderCount,
+        thumb: thumbInner(t.sku), name: esc(t.name) + ((t.sku && t.sku !== t.name) ? ` <span class="sku">(${esc(t.sku)})</span>` : ''),
+        badges: amazonBadgeList(t.sku) })),
+      ...otherRows('楽天市場', rPickTotal, rPickOrders, keyR, rakutenKeyParcels, rakutenSkuMethods, t => thumbInner(t.sku, rakutenImgPairKey(t))),
+      ...otherRows('ヤフショ', yPickTotal, yPickOrders, keyY, yahooKeyParcels, yahooSkuMethods, t => thumbInner(t.sku)),
+      ...otherRows('メルショ', mPickTotal, mPickOrders, keyM, mercariKeyParcels, mercariSkuMethods, t => thumbInner(t.sku)),
+      ...otherRows('Qoo10', qPickTotal, qPickOrders, keyQ, qoo10KeyParcels, qoo10SkuMethods, t => thumbInner(t.sku, '', t.imgAltKey)),
+    ];
+    // 並び：Amazon → 楽天 → ヤフショ → メルショ → Qoo10 で初めて出た所。同じ社内SKU は先に出た行へ寄せる
+    const merged = [], byUsku = new Map();
+    for (const it of items) {
+      let g = it.usku ? byUsku.get(it.usku) : null;
+      if (!g) { g = []; merged.push(g); if (it.usku) byUsku.set(it.usku, g); }
+      g.push(it);
+    }
+    const sum = (g, k) => g.reduce((n, it) => n + it[k], 0);
+    const mergedRows = merged.map(g => {
+      const qty = sum(g, 'totalQty'), parcels = sum(g, 'parcels');
+      const first = g[0];
+      let tail = first.badges.join('');
+      if (g.length > 1) {
+        // 同じモールの出品が2つ以上あるときは「Amazon（A-007）」のように番号で分ける
+        const label = it => g.filter(x => x.mall === it.mall).length > 1 ? `${it.mall}（${it.num}）` : it.mall;
+        tail = g.map(it => it.badges.map(b => `<span class="mg-badge"><span class="mg-mall">${esc(label(it))}</span>${b}</span>`).join('')).join('')
+          + `<div class="mg-parts">内訳　${g.map(it => `<span class="mg-part">${esc(label(it))} <b>${esc(it.totalQty)}</b></span>`).join('　＋　')}</div>`;
+      }
+      const thumb = (g.find(it => it.thumb.startsWith('<img')) || first).thumb;   // 先の行の画像が未登録なら、ほかの行の登録済みの画像
+      return `<tr><td class="thumb-cell">${thumb}</td><td class="num">${g.map(it => esc(it.num)).join('<br>')}</td><td class="${qtyCellCls(qty, parcels)}">${esc(qty)}</td><td class="cnt">${cntInner(parcels, sum(g, 'orderCount'))}</td><td class="name">${first.name}${tail}</td></tr>`;
+    }).join('');
+    // モールごとの [名前, 読込済みか, 商品別集計の注文数, 本日出荷しない等の数, そのうち MCF で出荷]
+    const malls = [['Amazon', aLoaded, aPick, aSkip, aMcf], ['楽天市場', rLoaded, rPick, rSkip, rMcf], ['ヤフショ', yLoaded, yPick, ySkip, yMcf],
+      ['メルショ', mLoaded, mPick, mSkip, mMcf], ['Qoo10', qLoaded, qPick, qSkip, qMcf]];
+    const allPick = malls.reduce((n, m) => n + m[2], 0);
+    const loadLine = malls.map(([m, ld, n]) => `<span class="mg-mall1">${!ld ? `<span class="mg-miss">${m} 未読込</span>`
+      : `${m} ${n}` + (m === 'Amazon' && load && load.amazon.missing.length ? `<span class="mg-miss">（${esc(amazonBandNames)}）</span>` : '')}</span>`).join(' ／ ');
+    const skipPart = (title, of) => {
+      const ns = malls.map(m => [m[0], of(m)]).filter(([, n]) => n);
+      return ns.length ? `${title} ${ns.reduce((n, x) => n + x[1], 0)}件（${ns.map(([m, n]) => `${m} ${n}`).join('・')}）` : '';
+    };
+    const skipText = [skipPart('本日出荷しない', m => m[3] - m[4]), skipPart('MCF で出荷', m => m[4])].filter(Boolean).join('・');
+    const multiRows = multiGroupRows(seq.amazonGroups, amazonSetBadges)
+      + [seq.rakutenGroups, seq.yahooGroups, seq.mercariGroups, seq.qoo10Groups].map(gs => multiGroupRows(gs, rakutenSetBadges)).join('');
+    totalHtml = `
+  ${band(`商品別集計（全モール） 注文：${allPick}件`)}
+  <p class="mg-load">読み込んだ注文　${loadLine}</p>${allPick ? `
+  <table class="total merged">
+    ${TOTAL_COLGROUP}
+    ${totalHead('商品名（コード）')}
+    <tbody>${mergedRows}${multiRows}</tbody>
+  </table>` : ''}${skipText ? `
+  <p class="skip-note">${skipText}（ピッキング不要。梱包・発送明細に記載）</p>` : ''}
+  <div class="mall-end">── 商品別集計 ここまで（全モール ${allPick}注文） ──</div>`;
+    mergedCss = `
+  /* ---- 商品別集計（全モールで1つの表。pmerge 2026-12-29）。字は前の形より小さくしない ---- */
+  .mg-load { font-size:11pt; font-weight:bold; margin:0 0 3mm; break-after:avoid; page-break-after:avoid; }
+  .mg-mall1 { white-space:nowrap; }   /* 折り返すときはモールの切れ目で */
+  .mg-miss { color:#b91c1c; font-weight:bold; -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+  .merged tr { break-inside:avoid; page-break-inside:avoid; }
+  .mg-parts { width:fit-content; margin-top:1.5mm; padding:0.8mm 2mm; border:1.5pt solid #000; font-size:12pt; line-height:1.5; }
+  .mg-part { white-space:nowrap; }
+  .mg-part b { font-size:14pt; }
+  /* またがる行の印：モール名と印を1組にして、収まらないときは組ごと次の行へ送る */
+  .mg-badge { display:inline-block; margin-left:3mm; }
+  .mg-mall { font-size:10.5pt; font-weight:bold; margin-right:1mm; white-space:nowrap; }
+  .mg-badge .mg-mall + span { margin-left:0; }`;
+  }
+
   // 帳票の Build 行（imgguard）：@page の左下の余白ボックスに Build と「画像一覧 N件（HH:MM 読込）」、
   // 読めなかったときは下中央に赤で警告。余白ボックスなので本文の組み（改頁・段組み）は変わらない
   const cssStr = s => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ') + '"';
@@ -2803,7 +2914,7 @@ function renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, q
   .order { margin-bottom:6mm; page-break-inside:avoid; break-inside:avoid; }
   .detail-cols td.thumb-cell, .detail-cols th.thumb-cell { width:22mm; }
   .detail-cols td.num,  .detail-cols th.num  { width:14mm; }
-  .detail-cols td.qty,  .detail-cols th.qty  { width:22mm; font-size:10.5pt; }
+  .detail-cols td.qty,  .detail-cols th.qty  { width:22mm; font-size:10.5pt; }${mergedCss}
 </style></head><body>
 
 <section class="sheet-portrait">
@@ -2874,13 +2985,30 @@ function renderCombinedPickingButton(amazon, rakuten, load, yahoo, mercari, qoo1
   // 行番号・識別子は帳票と画面の一覧で同じ結果を使う
   const seq = buildMultiGroups(amazon, rakuten, yahoo, mercari, qoo10);
   btn.addEventListener('click', async () => {
-    // 帳票を作る直前に sku-images.json を読み直す（imgguard。読めなくても印刷は止めない）
-    await loadSkuImages();
+    // 帳票を作る直前に sku-images.json と sku-usku.json を読み直す（imgguard・pmerge。読めなくても印刷は止めない）
+    await Promise.all([loadSkuImages(), loadSkuUsku()]);
     const dateNum = ((document.getElementById('s1-shipDate') || {}).value || '').replace(/-/g, '');
-    printHtmlDocument(renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, qoo10),
+    // 前の形（モール別）：チェックが入っているとき・対応表を一度も読めていないとき
+    printHtmlDocument(renderCombinedPickingHTML(amazon, rakuten, seq, load, yahoo, mercari, qoo10, pickingOldForm ? null : skuUskuMap),
                       'ピッキングリスト' + (dateNum ? '_' + dateNum : ''));
   });
   wrap.appendChild(btn);
+  // 前の形に戻す切り替え（pmerge）。選択はこの画面を開いている間だけ覚える（照合の後にボタンを作り直しても残す。保存はしない）
+  const oldForm = document.createElement('label');
+  oldForm.style.cssText = 'display:inline-flex;align-items:center;gap:6px;margin-left:12px;font-size:13px;cursor:pointer;';
+  const oldFormBox = document.createElement('input');
+  oldFormBox.type = 'checkbox';
+  oldFormBox.id = 'picking-old-form';
+  oldFormBox.checked = pickingOldForm;
+  oldFormBox.addEventListener('change', () => { pickingOldForm = oldFormBox.checked; });
+  oldForm.append(oldFormBox, '前の形（モール別）で印刷する');
+  wrap.appendChild(oldForm);
+  const uskuWarn = document.createElement('div');
+  uskuWarn.id = 'picking-usku-warn';
+  uskuWarn.style.cssText = 'margin-top:6px;font-size:13px;font-weight:bold;color:#b91c1c;';
+  uskuWarn.textContent = '⚠ 商品の対応表を読めなかったため、モール別の形で印刷します';
+  wrap.appendChild(uskuWarn);
+  renderSkuUskuWarn(uskuWarn);
   wrap.appendChild(renderPickingOrderList(seq, rakuten, yahoo, mercari, qoo10));
   // 照合の後に対象を絞って作り直すときは、同じ位置で差し替える
   if (old && old.isConnected) old.replaceWith(wrap);
@@ -5295,6 +5423,38 @@ async function loadSkuImages() {
   renderSkuImageStat();
   refreshSkuImageUI();
   return !!data;
+}
+
+// ============================================================
+// 商品の対応表：出品のキー → 社内SKU（U00-NNNN）。sku-usku.json（pmerge 2026-12-29）
+// 商品別集計で、同じ商品（社内SKU が同じ行）を全モールで1行にまとめるためだけに使う。
+// 手では直さない（限界くんの「出品SKU対応表」から書き出す）。読み方は sku-images.json と同じ（no-store、ページを開いたときと印刷のたび）。
+// キー：Amazon＝A:sku ／ 楽天＝R:商品管理番号#SKU管理番号（小文字）／ ヤフショ＝Y:商品コード（小文字。サブコードがあればサブコード）／
+//       メルカリ＝M:variant_id ／ Qoo10＝Q:商品番号（オプションコードのある明細は引かない）
+// ============================================================
+let skuUskuMap = null;        // 最後に読めた対応表。null ＝一度も読めていない（前の形で印刷する）
+let skuUskuTried = false;     // 1回でも読み込みを終えたか（読み込み中に警告を出さないため）
+let pickingOldForm = false;   // チェック「前の形（モール別）で印刷する」。保存しない（ページを開き直すと外れる）
+
+// 読み込み・読み直し。読めなければ（404・ネットワーク・形が違う・中身が空）前に読めた中身をそのまま使う
+async function loadSkuUsku() {
+  try {
+    const res = await fetch(ASSET_BASE + 'sku-usku.json', { cache: 'no-store' });
+    const d = res.ok ? await res.json() : null;
+    const src = d && d.map && typeof d.map === 'object' && !Array.isArray(d.map) ? d.map : {};
+    // 社内SKU の形でない値は使わない（空の値どうしで別の商品がまとまるのを防ぐ）
+    const m = {};
+    for (const k of Object.keys(src)) if (/^U\d{2}-\d{4}$/.test(src[k])) m[k] = src[k];
+    if (Object.keys(m).length) skuUskuMap = m;
+  } catch (_) {
+    // 読めなくても止めない（前の中身、無ければ前の形で印刷する）
+  }
+  skuUskuTried = true;
+  renderSkuUskuWarn();
+}
+// 印刷ボタンの下の警告。一度も読めていないときだけ出す
+function renderSkuUskuWarn(el = document.getElementById('picking-usku-warn')) {
+  if (el) el.style.display = (skuUskuTried && !skuUskuMap) ? '' : 'none';
 }
 
 // 読み込みの状態の文言。line＝「画像一覧 N件（HH:MM 読込）」（一度も読めていなければ ''）、
@@ -7912,6 +8072,7 @@ function parseRakutenCsv(csvText) {
       // 商品管理番号。SKU管理番号が別商品に再利用されている場合の切り分けに使う
       // （buildRakutenPickingData の複合クラスタキー）。画像参照は sku 側のまま。
       itemMgmtNo: gc(row, '商品管理番号'),
+      ...(gc(row, 'SKU管理番号') ? {} : { skuMissing: true }),   // sku が商品管理番号の代用のとき。商品の対応表を引かない（pmerge）
       skuInfo: gc(row, 'SKU情報')   // バリエーション内容（例 'サイズ:150g x1個'）。空なら非表示
     });
   }
@@ -11618,6 +11779,7 @@ function renderQoo10ShipWarnings(container, rep) {
   renderSettingsCards();
   renderStep1Sections();
   loadSkuImages();   // sku-images.json 読み込み（失敗時は空マップ＝画像なしで通常動作）
+  loadSkuUsku();     // sku-usku.json 読み込み（失敗時は前の形＝モール別で印刷）
 
   const today = essToday();   // ?asof= 有効時はその日付
   s1ShipDate.value = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
