@@ -5064,8 +5064,8 @@ function essPickingRakutenExcluding(rk, exclude) {
 // ヤマトの請求先分類コード（bunrui 2026-12-30）：B2用CSV の41列目に店舗ごとの番号を入れ、請求書を店舗別に分ける。
 // 番号と始める日はここだけに持つ。日付は STEP 1 の出荷予定日（'YYYY-MM-DD'）と比べる
 // ============================================================
-const BILLCODE_TRIAL_FROM = '2026-12-31';   // この日から ALL_FROM の前日まで：1回の出力につき1行だけ入れる
-const BILLCODE_ALL_FROM   = '2027-01-01';   // この日から：全行に入れる
+const BILLCODE_TRIAL_FROM = '2026-12-31';   // この日から ALL_FROM の前日まで：1回の出力につき1行だけ入れる（ALL_FROM と同じ日＝試しの日は無し。Kaz 2026-12-30）
+const BILLCODE_ALL_FROM   = '2026-12-31';   // この日から：全行に入れる
 const BILLCODE_COL = 40;                    // B2_HEADER の「請求先分類コード」（41列目）
 const BILLCODE_SHOPS = [   // storeName：Amazon だけ。店舗設定の店舗名に含まれる文字
   { shop: 'A-KPL', code: '011', mall: 'amazon',  storeName: '健康プラス研究所', label: 'Amazon 健康プラス研究所' },
