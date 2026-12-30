@@ -552,6 +552,7 @@
       <div id="q-picking-area"></div>
     </div>
     <div id="s1-convert-note"></div>
+    <label style="display:inline-flex;align-items:center;gap:6px;margin-bottom:10px;font-size:13px;cursor:pointer;"><input type="checkbox" id="s1-billcode-off" autocomplete="off">ヤマトの分類コードを入れない</label>
     <button class="btn-primary btn-orange" id="s1-convertBtn" disabled>B2取込CSVを作る</button>
     <span id="s1-busy" class="busy" role="status" aria-live="polite"></span>
     <div class="results" id="s1-drive-band"></div>
@@ -600,6 +601,7 @@
     <input type="file" id="s2-fileInput" accept=".csv,.txt" multiple style="display:none">
     <div id="s2-cp"></div>
     <div class="results" id="s2-dup-band"></div>
+    <div id="s2-billcode-band"></div>
     <button class="btn-primary btn-blue" id="s2-convertBtn" disabled>出荷通知ファイルを作る</button>
     <span id="s2-busy" class="busy" role="status" aria-live="polite"></span>
     <div class="results" id="s2-drive-band"></div>
@@ -5058,6 +5060,78 @@ function essPickingRakutenExcluding(rk, exclude) {
   return { ...rk, orders, total, multiCount };
 }
 
+// ============================================================
+// ヤマトの請求先分類コード（bunrui 2026-12-30）：B2用CSV の41列目に店舗ごとの番号を入れ、請求書を店舗別に分ける。
+// 番号と始める日はここだけに持つ。日付は STEP 1 の出荷予定日（'YYYY-MM-DD'）と比べる
+// ============================================================
+const BILLCODE_TRIAL_FROM = '2026-12-31';   // この日から ALL_FROM の前日まで：1回の出力につき1行だけ入れる
+const BILLCODE_ALL_FROM   = '2027-01-01';   // この日から：全行に入れる
+const BILLCODE_COL = 40;                    // B2_HEADER の「請求先分類コード」（41列目）
+const BILLCODE_SHOPS = [   // storeName：Amazon だけ。店舗設定の店舗名に含まれる文字
+  { shop: 'A-KPL', code: '011', mall: 'amazon',  storeName: '健康プラス研究所', label: 'Amazon 健康プラス研究所' },
+  { shop: 'A-MMD', code: '012', mall: 'amazon',  storeName: 'まいど萬福堂',     label: 'Amazon まいど萬福堂' },
+  { shop: 'R-MMD', code: '021', mall: 'rakuten', label: '楽天市場' },
+  { shop: 'Y-MMD', code: '031', mall: 'yahoo',   label: 'Yahoo!ショッピング' },
+  { shop: 'M-MMD', code: '041', mall: 'mercari', label: 'メルカリShops' },
+  { shop: 'Q-MMD', code: '051', mall: 'qoo10',   label: 'Qoo10' },
+];
+// お客様管理番号 → モール。正規表現と順番は convertToShipmentNotify（STEP 2 の振り分け）と同じ。どの形でもなければ ''
+function billcodeMall(orderId) {
+  if (AMAZON_ORDER_ID_RE.test(orderId)) return 'amazon';
+  if (RAKUTEN_ORDER_ID_RE.test(orderId)) return 'rakuten';
+  if (QOO10_ORDER_ID_RE.test(orderId)) return 'qoo10';
+  const yre = yahooOrderIdRe();
+  if (yre && yre.test(orderId)) return 'yahoo';
+  return MERCARI_ORDER_ID_RE.test(orderId) ? 'mercari' : '';
+}
+// → BILLCODE_SHOPS の1つ。分からなければ null。ご依頼主名（senderName）を見るのは Amazon だけ
+// （ほかのモールは、ご依頼主が注文者の名前になる注文があるため見ない）
+function billcodeShop(orderId, senderName) {
+  const mall = billcodeMall(orderId);
+  const hit = BILLCODE_SHOPS.filter(x => x.mall === mall
+    && (mall !== 'amazon' || String(senderName || '').includes(x.storeName)));
+  return hit.length === 1 ? hit[0] : null;   // Amazon の名前が両方に当たる・どちらにも当たらないときは null
+}
+// B2用CSV に出す行（照合などで決まった後）→ { rows, note, unknown }。元の行は書き換えない。
+//   note … 緑の行のそばに出す1行（'' なら出さない）／ unknown … 店舗が分からない注文（1件でもあれば B2用CSV を作らない）
+function billcodeApply(rows, dateStr) {
+  const off = document.getElementById('s1-billcode-off').checked;
+  if (off) return { rows, note: 'ヤマトの分類コード：入れていません（チェックあり）', unknown: [] };
+  const ymd = String(dateStr).replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
+  if (ymd < BILLCODE_TRIAL_FROM) return { rows, note: '', unknown: [] };
+  const shops = rows.map(r => billcodeShop(r[0], r[24]));
+  const unknown = new Map();
+  rows.forEach((r, i) => { if (!shops[i]) unknown.set(r[0], r[24]); });
+  if (unknown.size) return { rows, note: '', unknown: [...unknown] };
+  const put = (r, code) => { const c = r.slice(); c[BILLCODE_COL] = code; return c; };
+  if (ymd < BILLCODE_ALL_FROM) {
+    const count = new Map();
+    for (const r of rows) count.set(r[0], (count.get(r[0]) || 0) + 1);
+    const at = rows.findIndex(r => count.get(r[0]) === 1);   // 最初の「1注文1行」の注文
+    if (at < 0) return { rows, note: 'ヤマトの分類コード：1個口の注文が無いため、入れていません', unknown: [] };
+    return { rows: rows.map((r, i) => i === at ? put(r, shops[at].code) : r), unknown: [],
+      note: `ヤマトの分類コード：試しに1枚だけ入れました（注文番号 ${rows[at][0]}／${shops[at].label} ${shops[at].code}）` };
+  }
+  const counts = BILLCODE_SHOPS.map(x => [x.label, shops.filter(s => s === x).length]).filter(([, n]) => n);
+  return { rows: rows.map((r, i) => put(r, shops[i].code)), unknown: [],
+    note: `ヤマトの分類コード：全 ${rows.length} 行に入れました（${counts.map(([l, n]) => `${l} ${n}`).join('・')}）` };
+}
+// 知らせの1行（薄い灰色）
+function billcodeNoteItem(text) {
+  const el = essResultItem('', text);
+  el.style.cssText = 'display:block;margin-top:6px;background:#f4f4f5;border:1px solid #d4d4d8;color:#3f3f46;';
+  return el;
+}
+// 店舗が分からない注文があって B2用CSV を作らなかったときの赤い表示（表は開いて出す）
+function billcodeRenderStop(unknown) {
+  renderRakutenWarningSection(s1Results, 's1-billcode-stop',
+    `⛔ 店舗が分からない注文があるため、B2用CSVを作りませんでした：${unknown.length}件 — `
+      + '依頼主設定の Amazon の店舗名に「健康プラス研究所」か「まいど萬福堂」のどちらか1つを入れて保存し、Amazon のファイルを読み込み直してから、もう一度作ってください。'
+      + '急ぐときは、変換ボタンの上の「ヤマトの分類コードを入れない」にチェックを入れて作り直せば進めます（番号は入りません）。ピッキングリストは印刷できます',
+    ['注文番号', '店舗名'], unknown.map(([id, name]) => [id, name || '（空）']), 'error');
+  document.querySelector('#s1-billcode-stop > button').click();
+}
+
 // B2用CSVのバイト列（本番と同じ組み立て：ヘッダ＋行を CRLF でつなぎ末尾 CRLF・Shift-JIS）
 function essB2Bytes(rows) {
   const csvText = [toCsvLine(B2_HEADER), ...rows.map(toCsvLine)].join('\r\n') + '\r\n';
@@ -5180,13 +5254,17 @@ async function essB2Output(rows, dateStr, onExclude, cpRecs = []) {
       await essPreAuth();
       const st = essWorkStamp();
       const hms = nowStamp().hms;
-      if (rows.length) {
+      const bill = billcodeApply(rows, dateStr);
+      if (bill.unknown.length) {
+        billcodeRenderStop(bill.unknown);   // B2用CSV は作らない（02 にも保存しない）。クリックポスト用CSV は出す
+      } else if (rows.length) {
         const filename = `b2cloud_${dateStr}_${hms}_照合なし.csv`;
-        const bytes = essB2Bytes(rows);
+        const bytes = essB2Bytes(bill.rows);
         downloadBlob(filename, new Blob([bytes], { type: 'text/csv' }));
         const ok = essResultItem('success', `✓ ${filename}（${essB2CountText(rows)}）を出力（照合なし）`);
         ok.id = 's1-ess-done';
         s1Results.appendChild(ok);
+        if (bill.note) s1Results.appendChild(billcodeNoteItem(bill.note));
         s1OutputDone = true;
         updateS1ConvertLabel();
         essSaveAndReport('s1', 'b2csv', '', bytes, filename, {
@@ -5229,13 +5307,16 @@ async function essB2Output(rows, dateStr, onExclude, cpRecs = []) {
 
   const hms = nowStamp().hms;
   let b2Save = null;
-  if (!outRows.length) {
+  const bill = billcodeApply(outRows, dateStr);
+  if (bill.unknown.length) {
+    billcodeRenderStop(bill.unknown);   // B2用CSV は作らない（02 にも保存しない）。クリックポスト用CSV は出す
+  } else if (!outRows.length) {
     s1Results.appendChild(essB2NoneItem(rows.length
       ? 'B2用CSV：照合の結果、出力する注文なし（クリックポストのみ出力）'
       : 'B2用CSV：出力する注文なし（クリックポストのみ）'));
   } else {
     const filename = `b2cloud_${dateStr}_${hms}.csv`;
-    const bytes = essB2Bytes(outRows);
+    const bytes = essB2Bytes(bill.rows);
     const head = `✓ ${filename}（${essB2CountText(outRows)}）を出力（照合で除外 ${nIssued + nExported}件：発行済み ${nIssued}／発行記録なし ${nExported}）`;
     let ok;
     try {
@@ -5244,6 +5325,7 @@ async function essB2Output(rows, dateStr, onExclude, cpRecs = []) {
       ok = essResultItem('success', `${head} → 02_B2用CSV に保存中…`);
       ok.id = 's1-ess-done';
       s1Results.appendChild(ok);
+      if (bill.note) s1Results.appendChild(billcodeNoteItem(bill.note));
       s1OutputDone = true;
       updateS1ConvertLabel();
     } catch (e) {
@@ -6330,6 +6412,7 @@ function s2HandleFiles(files) {
         updateS2ConvertEnabled();
         s2Results.innerHTML = '';
         s2RenderDupBand();   // 読み込み済みの全ファイルで計算し直す
+        s2RenderBillcodeBand();
         s2CpMaybeReload();   // cpreload：STEP 1 の出力が画面に無ければ 06 から読み直す（ログイン済みのときだけ。読めたら照合し直す）
       }
     };
@@ -6601,6 +6684,55 @@ function s2RenderDupBand() {
   line('STEP1 で個口数を選んだ複数個口ならそのままで構いません。'
     + '二重印刷・再発行なら、荷物が二重に出ていないか確認してください。');
   band.appendChild(item);
+}
+
+// ヤマトの分類コードの確かめ（bunrui 2026-12-30）：読み込んだ発行済データの番号が店舗と合うか。知らせるだけで、出荷通知は止めない。
+// 発行済データの列名は「ご請求先分類コード」（実物）。B2用CSV と同じ「請求先分類コード」でも読む。列の無いファイルは飛ばす
+function s2BillcodeRows() {
+  const out = new Map();   // 同じ送り状（同じファイルを2回読み込んだ等）は1件にする
+  for (const { buffer } of s2Files) {
+    const lines = splitCsvRecords(decodeBuffer(buffer)).filter(l => l.trim()).map(parseCsvLine);
+    const heads = (lines[0] || []).map(h => h.trim());
+    const at = name => heads.indexOf(name);
+    const iCode = [at('ご請求先分類コード'), at('請求先分類コード')].find(i => i >= 0);
+    const [iId, iTrk, iDate, iName] = ['お客様管理番号', '伝票番号', '出荷予定日', 'ご依頼主名'].map(at);
+    if (iCode == null || iId < 0 || iTrk < 0 || iDate < 0) continue;
+    for (const r of lines.slice(1)) {
+      const get = i => (r[i] || '').trim();
+      const orderId = get(iId), mall = billcodeMall(orderId), date = normalizeRakutenShipDate(get(iDate));
+      if (!mall || !get(iTrk) || !date) continue;   // 手入力の送り状など、どのモールの形でもない行は対象外
+      const shop = billcodeShop(orderId, get(iName));
+      out.set([orderId, get(iTrk), get(iCode)].join('\t'), { orderId, date, code: get(iCode),
+        store: shop ? shop.label : `Amazon（${get(iName) || '店舗名なし'}）`, want: shop ? shop.code : '' });
+    }
+  }
+  return [...out.values()];
+}
+function s2RenderBillcodeBand() {
+  const band = document.getElementById('s2-billcode-band');
+  band.innerHTML = '';
+  try {
+    const rows = s2BillcodeRows();
+    const trial = rows.filter(x => x.date >= BILLCODE_TRIAL_FROM && x.date < BILLCODE_ALL_FROM);
+    if (trial.length) {
+      const hit = trial.filter(x => x.code);
+      band.appendChild(billcodeNoteItem(`ヤマトの分類コードが入った送り状：${hit.length}件`
+        + (hit.length ? `（${hit.map(x => `注文番号 ${x.orderId}／${x.code}`).join('、')}）` : '')));
+    }
+    const all = rows.filter(x => x.date >= BILLCODE_ALL_FROM);
+    if (all.length && all.every(x => !x.code)) {
+      band.appendChild(billcodeNoteItem('分類コードの入っていない送り状だけです'));
+    } else {
+      const bad = all.filter(x => !x.want || x.code !== x.want);
+      renderRakutenWarningSection(band, 's2-billcode-bad', `⚠ ヤマトの分類コードが店舗と違う送り状：${bad.length}件`,
+        ['注文番号', '店舗', '入っている番号', '正しい番号'],
+        bad.map(x => [x.orderId, x.store, x.code || '（空）', x.want || '（店舗が分からない）']), 'error');
+      if (bad.length) band.querySelector('#s2-billcode-bad > button').click();
+    }
+  } catch (e) {
+    band.appendChild(billcodeNoteItem(`ヤマトの分類コードを確かめられませんでした（${e.message}）— 出荷通知ファイルは作れます`));
+  }
+  if (band.firstChild) band.lastChild.style.marginBottom = '14px';
 }
 
 // ============================================================
