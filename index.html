@@ -348,6 +348,20 @@
     }
     .btn-add-store:hover { border-color: #e77a1a; color: #e77a1a; background: #fff9f5; }
 
+    /* 請求先顧客コード・請求先分類コード・運賃管理番号（bunrui2）：3つを横に並べる */
+    .store-card-grid .code-row { grid-column: span 2; display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 12px; }
+    .code-row .field input { min-width: 0; }
+    /* 依頼主設定の鍵（bunrui2）：#tab-settings に locked が付いている間は見るだけ（入力欄は readOnly） */
+    #tab-settings.locked .edit-only, #tab-settings:not(.locked) .locked-only,
+    #tab-settings.first .cancel-only { display: none; }
+    #tab-settings.locked .field input { background: #e9e9ec; border-color: #d4d4d8; color: #333; box-shadow: none; cursor: default; }
+    .settings-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px;
+      border: 1px solid #d4d4d8; border-radius: 8px; padding: 10px 14px; background: #f4f4f5; font-size: 13px; color: #3f3f46; }
+    #tab-settings:not(.locked) .settings-bar { background: #fff7ed; border-color: #fdba74; color: #9a3412; }
+    .settings-bar .btn-aux { padding: 8px 18px; font-size: 13.5px; }
+    .btn-cancel { background: #fff; color: #555; border: 1px solid #ccc; margin-top: 10px; }
+    .btn-cancel:hover { background: #f3f3f3; }
+
     /* === Footer === */
     .footer {
       border-top: 1px solid #eee;
@@ -421,37 +435,46 @@
     <div class="settings-intro">
       ヤマトB2クラウドに登録している<strong>依頼主（発送元）情報</strong>を入力してください。<br>
       設定はこのブラウザに保存されます。Google にログインしているときは、Drive（EC出荷記録/00_ツール設定）にも控えを保存します。<br>
-      このブラウザの設定が空のときは、画面上部の「Drive の控えから設定を戻す」で Drive の控えから戻せます。複数店舗の追加・削除が可能です。
+      このブラウザの設定が空のときは、画面上部の「Drive の控えから設定を戻す」で Drive の控えから戻せます。複数店舗の追加・削除が可能です。<br>
+      <strong>請求先分類コード</strong>は、ヤマトの請求書を店舗別に分けるための3桁の番号です。店舗ごとに違う番号を入れます。
+    </div>
+    <div class="settings-bar">
+      <span class="locked-only">今は見るだけです。変えるときは［編集］を押してください。</span>
+      <button type="button" class="btn-aux locked-only settings-edit">編集</button>
+      <span class="edit-only">編集中です。終わったら、いちばん下の［保存してSTEP 1へ］を押してください。</span>
+      <button type="button" class="btn-aux edit-only cancel-only settings-cancel">やめる</button>
     </div>
     <div class="section-label">店舗情報</div>
     <div id="settings-cards"></div>
-    <button class="btn-add-store" id="add-store-btn">＋ 店舗を追加</button>
+    <button class="btn-add-store edit-only" id="add-store-btn">＋ 店舗を追加</button>
     <div class="section-label" style="margin-top:18px;">楽天市場（B2依頼主・1店舗）</div>
     <div class="info-box" style="margin-bottom:10px;">
       楽天市場分のB2クラウド取込CSVの<strong>ご依頼主</strong>に使われます。上のAmazon店舗設定とは独立です。<br>
-      注文者と送付先が異なる注文（RMSの送付先一致フラグが0）は、ご依頼主欄に注文者を入れます。請求先顧客コード・運賃管理番号は常にこの設定の値を使います。
+      注文者と送付先が異なる注文（RMSの送付先一致フラグが0）は、ご依頼主欄に注文者を入れます。請求先顧客コード・請求先分類コード・運賃管理番号は常にこの設定の値を使います。
     </div>
     <div id="rakuten-settings-card"></div>
     <div class="section-label" style="margin-top:18px;">Yahoo!ショッピング（B2依頼主・1店舗）</div>
     <div class="info-box" style="margin-bottom:10px;">
       Yahoo!ショッピング分のB2クラウド取込CSVの<strong>ご依頼主</strong>に使われます。Amazon・楽天市場の設定とは独立です。<br>
-      お届け先と注文者の氏名・郵便番号・住所・電話のどれかが違う注文（ギフト等）は、ご依頼主欄に注文者を入れます。請求先顧客コード・運賃管理番号は常にこの設定の値を使います。<br>
+      お届け先と注文者の氏名・郵便番号・住所・電話のどれかが違う注文（ギフト等）は、ご依頼主欄に注文者を入れます。請求先顧客コード・請求先分類コード・運賃管理番号は常にこの設定の値を使います。<br>
       <strong>ストアアカウント</strong>は注文番号の先頭（例 mampukudo-10000001 の mampukudo）です。STEP 2 で発行済データからYahoo!ショッピングの注文を見分けるのに使います。
     </div>
     <div id="yahoo-settings-card"></div>
     <div class="section-label" style="margin-top:18px;">メルカリShops（B2依頼主・1店舗）</div>
     <div class="info-box" style="margin-bottom:10px;">
       メルカリShops分のB2クラウド取込CSVの<strong>ご依頼主</strong>に使われます。Amazon・楽天市場・Yahoo!ショッピングの設定とは独立です（他のモールの設定で代わりに出すことはありません）。<br>
-      メルカリShopsの注文データの請求先はお届け先の写しで注文者を表さないため、ご依頼主は<strong>常にこの設定</strong>（店舗名）です。請求先顧客コード・運賃管理番号も常にこの設定の値を使います。
+      メルカリShopsの注文データの請求先はお届け先の写しで注文者を表さないため、ご依頼主は<strong>常にこの設定</strong>（店舗名）です。請求先顧客コード・請求先分類コード・運賃管理番号も常にこの設定の値を使います。
     </div>
     <div id="mercari-settings-card"></div>
     <div class="section-label" style="margin-top:18px;">Qoo10（B2依頼主・1店舗）</div>
     <div class="info-box" style="margin-bottom:10px;">
       Qoo10分のB2クラウド取込CSVの<strong>ご依頼主</strong>に使われます。Amazon・楽天市場・Yahoo!ショッピング・メルカリShopsの設定とは独立です（他のモールの設定で代わりに出すことはありません）。<br>
-      Qoo10 の配送管理ファイルには注文者の住所が無いため、ご依頼主は<strong>常にこの設定</strong>（店舗名）です。請求先顧客コード・運賃管理番号も常にこの設定の値を使います。
+      Qoo10 の配送管理ファイルには注文者の住所が無いため、ご依頼主は<strong>常にこの設定</strong>（店舗名）です。請求先顧客コード・請求先分類コード・運賃管理番号も常にこの設定の値を使います。
     </div>
     <div id="qoo10-settings-card"></div>
-    <button class="btn-primary btn-green" id="save-settings-btn">保存してSTEP 1へ</button>
+    <button type="button" class="btn-primary btn-blue locked-only settings-edit">編集</button>
+    <button class="btn-primary btn-green edit-only" id="save-settings-btn">保存してSTEP 1へ</button>
+    <button type="button" class="btn-primary btn-cancel edit-only cancel-only settings-cancel">やめる</button>
     <div id="settings-result"></div>
   </div>
 
@@ -3121,6 +3144,14 @@ function esc(v) {
   return String(v||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
 }
 
+// 請求先分類コードの欄（5種類のカードで共通）。保存済みの設定に項目が無ければ、初めの番号（BILLCODE_DEFAULTS）を出す
+function billcodeField(mall, s) {
+  return `<div class="field">
+          <label>請求先分類コード（3桁）</label>
+          <input type="text" data-field="billingClassCode" value="${esc(billcodeOf(mall, s))}" placeholder="例：011">
+        </div>`;
+}
+
 function addStoreCard(store) {
   const container = document.getElementById('settings-cards');
   const idx = container.children.length + 1;
@@ -3130,7 +3161,7 @@ function addStoreCard(store) {
   card.innerHTML = `
     <div class="store-card-header">
       <span class="store-card-title">店舗 ${idx}</span>
-      <button class="btn-delete-store" type="button">削除</button>
+      <button class="btn-delete-store edit-only" type="button">削除</button>
     </div>
     <div class="store-card-grid">
       <div class="field full">
@@ -3153,13 +3184,16 @@ function addStoreCard(store) {
         <label>会社名・建物名</label>
         <input type="text" data-field="building" value="${esc(s.building)}" placeholder="例：株式会社○○">
       </div>
-      <div class="field">
-        <label>請求先顧客コード</label>
-        <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="例：012345678901">
-      </div>
-      <div class="field">
-        <label>運賃管理番号</label>
-        <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="例：01">
+      <div class="code-row">
+        <div class="field">
+          <label>請求先顧客コード</label>
+          <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="例：012345678901">
+        </div>
+        ${billcodeField('amazon', s)}
+        <div class="field">
+          <label>運賃管理番号</label>
+          <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="例：01">
+        </div>
       </div>
     </div>
   `;
@@ -3220,13 +3254,16 @@ function renderRakutenSenderCard() {
         <label>会社名・建物名</label>
         <input type="text" data-field="building" value="${esc(s.building)}" placeholder="例：株式会社○○">
       </div>
-      <div class="field">
-        <label>請求先顧客コード</label>
-        <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
-      </div>
-      <div class="field">
-        <label>運賃管理番号</label>
-        <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+      <div class="code-row">
+        <div class="field">
+          <label>請求先顧客コード</label>
+          <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
+        ${billcodeField('rakuten', s)}
+        <div class="field">
+          <label>運賃管理番号</label>
+          <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
       </div>
     </div>
   `;
@@ -3278,13 +3315,16 @@ function renderYahooSenderCard() {
         <label>会社名・建物名</label>
         <input type="text" data-field="building" value="${esc(s.building)}" placeholder="例：株式会社○○">
       </div>
-      <div class="field">
-        <label>請求先顧客コード</label>
-        <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
-      </div>
-      <div class="field">
-        <label>運賃管理番号</label>
-        <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+      <div class="code-row">
+        <div class="field">
+          <label>請求先顧客コード</label>
+          <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
+        ${billcodeField('yahoo', s)}
+        <div class="field">
+          <label>運賃管理番号</label>
+          <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
       </div>
     </div>
   `;
@@ -3332,13 +3372,16 @@ function renderMercariSenderCard() {
         <label>会社名・建物名</label>
         <input type="text" data-field="building" value="${esc(s.building)}" placeholder="例：株式会社○○">
       </div>
-      <div class="field">
-        <label>請求先顧客コード</label>
-        <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
-      </div>
-      <div class="field">
-        <label>運賃管理番号</label>
-        <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+      <div class="code-row">
+        <div class="field">
+          <label>請求先顧客コード</label>
+          <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
+        ${billcodeField('mercari', s)}
+        <div class="field">
+          <label>運賃管理番号</label>
+          <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
       </div>
     </div>
   `;
@@ -3386,19 +3429,24 @@ function renderQoo10SenderCard() {
         <label>会社名・建物名</label>
         <input type="text" data-field="building" value="${esc(s.building)}" placeholder="例：株式会社○○">
       </div>
-      <div class="field">
-        <label>請求先顧客コード</label>
-        <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
-      </div>
-      <div class="field">
-        <label>運賃管理番号</label>
-        <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+      <div class="code-row">
+        <div class="field">
+          <label>請求先顧客コード</label>
+          <input type="text" data-field="customerCode" value="${esc(s.customerCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
+        ${billcodeField('qoo10', s)}
+        <div class="field">
+          <label>運賃管理番号</label>
+          <input type="text" data-field="fareCode" value="${esc(s.fareCode)}" placeholder="B2クラウドの契約情報を確認して入力">
+        </div>
       </div>
     </div>
   `;
   container.appendChild(card);
 }
 
+// 保存済みの設定からカードを作り直す（開いたとき・［編集］・［やめる］・保存の後・控えから戻した後）。
+// 店舗が1件でも保存されていれば見るだけの状態にする。1件も無ければ初めから変えられる（戻す先が無いので［やめる］は出さない）
 function renderSettingsCards() {
   const container = document.getElementById('settings-cards');
   container.innerHTML = '';
@@ -3408,6 +3456,37 @@ function renderSettingsCards() {
   renderYahooSenderCard();
   renderMercariSenderCard();
   renderQoo10SenderCard();
+  document.getElementById('tab-settings').classList.toggle('first', stores.length === 0);
+  settingsSetLocked(stores.length > 0);
+}
+// 見るだけ（true）／編集中（false）。ボタンの出し分けは CSS（.locked）
+function settingsSetLocked(locked) {
+  const tab = document.getElementById('tab-settings');
+  tab.classList.toggle('locked', locked);
+  tab.querySelectorAll('[data-field]').forEach(i => { i.readOnly = locked; });
+}
+document.querySelectorAll('.settings-edit').forEach(b => b.addEventListener('click', () => {
+  document.getElementById('settings-result').innerHTML = '';
+  renderSettingsCards();   // ほかのブラウザのタブで保存されていても、今の保存済みの値から始める
+  settingsSetLocked(false);
+}));
+document.querySelectorAll('.settings-cancel').forEach(b => b.addEventListener('click', () => {
+  document.getElementById('settings-result').innerHTML = '';
+  renderSettingsCards();
+}));
+// 請求先分類コードの検査（全カード）：半角数字3桁・店舗ごとに違う番号。→ 赤で出す文の配列（空なら合格）
+function settingsBillcodeErrors() {
+  const seen = new Map(), out = [];
+  document.querySelectorAll('#tab-settings .store-card').forEach(card => {
+    const get = f => card.querySelector(`[data-field="${f}"]`).value.trim();
+    const title = card.querySelector('.store-card-title').textContent.replace('（B2依頼主）', '');
+    const label = card.parentNode.id === 'settings-cards' ? `${title}（${get('name')}）` : title;
+    const code = get('billingClassCode');
+    if (!BILLCODE_RE.test(code)) out.push(`${label}の「請求先分類コード」${code ? `が「${code}」になっています` : 'が空です'}。半角の数字3桁で入れてください。`);
+    else if (seen.has(code)) out.push(`${seen.get(code)}と${label}の「請求先分類コード」が同じ番号（${code}）です。店舗ごとに違う番号を入れてください。`);
+    else seen.set(code, label);
+  });
+  return out;
 }
 
 document.getElementById('add-store-btn').addEventListener('click', () => {
@@ -3419,7 +3498,8 @@ document.getElementById('add-store-btn').addEventListener('click', () => {
     const g = f => (firstCard.querySelector(`[data-field="${f}"]`) || {}).value || '';
     seed = {
       name: g('name'), tel: g('tel'), postal: g('postal'), address: g('address'),
-      building: g('building'), customerCode: g('customerCode'), fareCode: g('fareCode')
+      building: g('building'), customerCode: g('customerCode'), fareCode: g('fareCode'),
+      billingClassCode: ''   // 番号は店舗ごとに違うので写さない（空の項目を置き、店舗名からの初めの番号も入れない）
     };
   }
   addStoreCard(seed);
@@ -3443,12 +3523,19 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
       building:     get('building').trim(),
       customerCode: get('customerCode').trim(),
       fareCode:     get('fareCode').trim(),
+      billingClassCode: get('billingClassCode').trim(),
     });
   });
 
   const result = document.getElementById('settings-result');
   if (hasError || stores.length === 0) {
     result.innerHTML = '<div class="result-item error" style="display:block;margin-top:0;">店舗名は必須です。すべての店舗に店舗名を入力してください。</div>';
+    return;
+  }
+  const codeErrors = settingsBillcodeErrors();
+  if (codeErrors.length) {   // 何も保存しない。編集中のまま・入力した値も残す
+    result.innerHTML = '<div class="result-item error" style="display:block;margin-top:0;white-space:pre-line;"></div>';
+    result.firstChild.textContent = ['保存していません。', ...codeErrors].join('\n');
     return;
   }
 
@@ -3462,6 +3549,7 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
     saveRakutenSender({
       name: g('name'), tel: g('tel'), postal: g('postal'), address: g('address'),
       building: g('building'), customerCode: g('customerCode'), fareCode: g('fareCode'),
+      billingClassCode: g('billingClassCode'),
     });
   }
   // ヤフショ（B2依頼主・1店舗固定）：楽天と同じく入力途中でも別キーへ保存する（必須の検査は使用時 getYahooSenderStore）
@@ -3471,6 +3559,7 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
     saveYahooSender({
       name: g('name'), tel: g('tel'), postal: g('postal'), address: g('address'),
       building: g('building'), customerCode: g('customerCode'), fareCode: g('fareCode'), storeAccount: g('storeAccount'),
+      billingClassCode: g('billingClassCode'),
     });
   }
   // メルカリ（B2依頼主・1店舗固定）：楽天・ヤフショと同じく入力途中でも別キーへ保存する（必須の検査は使用時 getMercariSenderStore）
@@ -3480,6 +3569,7 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
     saveMercariSender({
       name: g('name'), tel: g('tel'), postal: g('postal'), address: g('address'),
       building: g('building'), customerCode: g('customerCode'), fareCode: g('fareCode'),
+      billingClassCode: g('billingClassCode'),
     });
   }
   // Qoo10（B2依頼主・1店舗固定）：メルカリと同じく入力途中でも別キーへ保存する（必須の検査は使用時 getQoo10SenderStore）
@@ -3489,10 +3579,13 @@ document.getElementById('save-settings-btn').addEventListener('click', () => {
     saveQoo10Sender({
       name: g('name'), tel: g('tel'), postal: g('postal'), address: g('address'),
       building: g('building'), customerCode: g('customerCode'), fareCode: g('fareCode'),
+      billingClassCode: g('billingClassCode'),
     });
   }
 
+  renderSettingsCards();   // 見るだけに戻す
   renderStep1Sections();
+  s2RenderBillcodeBand();  // 読み込んである発行済データを、新しい番号で確かめ直す
   // 店舗設定の控えを Drive に取る。essPreAuth はクリックの同期部分で呼ぶ（ハンドラは同期のまま）
   const auth = essPreAuth();
   auth.then(a => {
@@ -4165,6 +4258,8 @@ function essSettingsValidate(obj) {
       if (!Object.prototype.hasOwnProperty.call(o, k)) return `${label}.${k}：無い`;
       if (typeof o[k] !== 'string') return `${label}.${k}：文字列でない`;
     }
+    // 請求先分類コード（bunrui2）：この項目の無い前の控えも通す（戻した後は初めの番号になる）
+    if (Object.prototype.hasOwnProperty.call(o, 'billingClassCode') && typeof o.billingClassCode !== 'string') return `${label}.billingClassCode：文字列でない`;
     return o.name.trim() === '' ? `${label}.name：空` : '';
   };
   if (!isObj(obj)) return ng('控えの形が違う');
@@ -4419,6 +4514,7 @@ function essSettingsRenderPicks(picks) {
       if (pick.obj.qoo10Sender) saveQoo10Sender(pick.obj.qoo10Sender);
       renderSettingsCards();
       renderStep1Sections();
+      s2RenderBillcodeBand();
       essSettingsSummaryMsg('', '');
       essSettingsLine('ok', `✓ Drive の控え（${pick.obj.savedAt}）から設定を戻しました`);
     });
@@ -5062,19 +5158,34 @@ function essPickingRakutenExcluding(rk, exclude) {
 
 // ============================================================
 // ヤマトの請求先分類コード（bunrui 2026-12-30）：B2用CSV の41列目に店舗ごとの番号を入れ、請求書を店舗別に分ける。
-// 番号と始める日はここだけに持つ。日付は STEP 1 の出荷予定日（'YYYY-MM-DD'）と比べる
+// 番号は依頼主設定（billingClassCode）の値を使う（bunrui2）。日付は STEP 1 の出荷予定日（'YYYY-MM-DD'）と比べる
 // ============================================================
-const BILLCODE_TRIAL_FROM = '2026-12-31';   // この日から ALL_FROM の前日まで：1回の出力につき1行だけ入れる（ALL_FROM と同じ日＝試しの日は無し。Kaz 2026-12-30）
-const BILLCODE_ALL_FROM   = '2026-12-31';   // この日から：全行に入れる
-const BILLCODE_COL = 40;                    // B2_HEADER の「請求先分類コード」（41列目）
-const BILLCODE_SHOPS = [   // storeName：Amazon だけ。店舗設定の店舗名に含まれる文字
-  { shop: 'A-KPL', code: '011', mall: 'amazon',  storeName: '健康プラス研究所', label: 'Amazon 健康プラス研究所' },
-  { shop: 'A-MMD', code: '012', mall: 'amazon',  storeName: 'まいど萬福堂',     label: 'Amazon まいど萬福堂' },
-  { shop: 'R-MMD', code: '021', mall: 'rakuten', label: '楽天市場' },
-  { shop: 'Y-MMD', code: '031', mall: 'yahoo',   label: 'Yahoo!ショッピング' },
-  { shop: 'M-MMD', code: '041', mall: 'mercari', label: 'メルカリShops' },
-  { shop: 'Q-MMD', code: '051', mall: 'qoo10',   label: 'Qoo10' },
+const BILLCODE_FROM = '2026-12-31';   // この日から全行に入れる
+const BILLCODE_COL = 40;              // B2_HEADER の「請求先分類コード」（41列目）
+const BILLCODE_RE = /^[0-9]{3}$/;
+// 初めの番号：保存済みの設定に billingClassCode の項目が無いときだけ使う。storeName は Amazon だけ（店舗名に含まれる文字）
+const BILLCODE_DEFAULTS = [
+  { code: '011', mall: 'amazon', storeName: '健康プラス研究所' },
+  { code: '012', mall: 'amazon', storeName: 'まいど萬福堂' },
+  { code: '021', mall: 'rakuten' },
+  { code: '031', mall: 'yahoo' },
+  { code: '041', mall: 'mercari' },
+  { code: '051', mall: 'qoo10' },
 ];
+// 依頼主設定の1件 → 番号。項目があれば空でもその値。無ければ初めの番号（Amazon の店舗名が両方に当たる・どちらにも当たらないときは ''）
+function billcodeOf(mall, s) {
+  if (s && Object.prototype.hasOwnProperty.call(s, 'billingClassCode')) return String(s.billingClassCode || '').trim();
+  const name = String((s || {}).name || '');
+  const hit = BILLCODE_DEFAULTS.filter(x => x.mall === mall && (!x.storeName || name.includes(x.storeName)));
+  return hit.length === 1 ? hit[0].code : '';
+}
+// 今の依頼主設定の全店舗 [{ mall, name, label, code }]
+function billcodeShops() {
+  const one = (mall, s, label) => ({ mall, name: String((s || {}).name || ''), label, code: billcodeOf(mall, s) });
+  return [...loadStores().map(s => one('amazon', s, `Amazon ${String(s.name || '').replace(/（Amazon）$/, '')}`)),
+    one('rakuten', loadRakutenSender(), '楽天市場'), one('yahoo', loadYahooSender(), 'Yahoo!ショッピング'),
+    one('mercari', loadMercariSender(), 'メルカリShops'), one('qoo10', loadQoo10Sender(), 'Qoo10')];
+}
 // お客様管理番号 → モール。正規表現と順番は convertToShipmentNotify（STEP 2 の振り分け）と同じ。どの形でもなければ ''
 function billcodeMall(orderId) {
   if (AMAZON_ORDER_ID_RE.test(orderId)) return 'amazon';
@@ -5084,51 +5195,57 @@ function billcodeMall(orderId) {
   if (yre && yre.test(orderId)) return 'yahoo';
   return MERCARI_ORDER_ID_RE.test(orderId) ? 'mercari' : '';
 }
-// → BILLCODE_SHOPS の1つ。分からなければ null。ご依頼主名（senderName）を見るのは Amazon だけ
-// （ほかのモールは、ご依頼主が注文者の名前になる注文があるため見ない）
-function billcodeShop(orderId, senderName) {
-  const mall = billcodeMall(orderId);
-  const hit = BILLCODE_SHOPS.filter(x => x.mall === mall
-    && (mall !== 'amazon' || String(senderName || '').includes(x.storeName)));
-  return hit.length === 1 ? hit[0] : null;   // Amazon の名前が両方に当たる・どちらにも当たらないときは null
+// → shops（billcodeShops）の1つ。分からなければ null。ご依頼主名（senderName）を見るのは Amazon だけ
+// （ほかのモールは、ご依頼主が注文者の名前になる注文があるため見ない）。Amazon は店舗名の完全一致。
+// partial（STEP 2）なら、完全一致が無いとき convertToShipmentNotify と同じ部分一致でも探す
+function billcodeShop(shops, orderId, senderName, partial) {
+  const mall = billcodeMall(orderId), own = shops.filter(x => x.mall === mall);
+  if (mall !== 'amazon') return own[0] || null;
+  let name = String(senderName || '');
+  if (partial && name && !own.some(x => x.name === name)) {
+    name = (own.find(x => name.includes(x.name) || x.name.includes(name)) || {}).name;
+  }
+  const hit = own.filter(x => x.name === name);
+  return hit.length && hit.every(x => x.code === hit[0].code) ? hit[0] : null;   // 同じ店舗名で番号が違えば分からない
 }
 // B2用CSV に出す行（照合などで決まった後）→ { rows, note, unknown }。元の行は書き換えない。
-//   note … 緑の行のそばに出す1行（'' なら出さない）／ unknown … 店舗が分からない注文（1件でもあれば B2用CSV を作らない）
+//   note … 緑の行のそばに出す1行（'' なら出さない）
+//   unknown … 番号が決まらない注文 [注文番号, 店舗, 理由]（1件でもあれば B2用CSV を作らない）
 function billcodeApply(rows, dateStr) {
   const off = document.getElementById('s1-billcode-off').checked;
   if (off) return { rows, note: 'ヤマトの分類コード：入れていません（チェックあり）', unknown: [] };
   const ymd = String(dateStr).replace(/^(\d{4})(\d{2})(\d{2})$/, '$1-$2-$3');
-  if (ymd < BILLCODE_TRIAL_FROM) return { rows, note: '', unknown: [] };
-  const shops = rows.map(r => billcodeShop(r[0], r[24]));
+  if (ymd < BILLCODE_FROM) return { rows, note: '', unknown: [] };
+  const all = billcodeShops(), shops = rows.map(r => billcodeShop(all, r[0], r[24]));
   const unknown = new Map();
-  rows.forEach((r, i) => { if (!shops[i]) unknown.set(r[0], r[24]); });
-  if (unknown.size) return { rows, note: '', unknown: [...unknown] };
-  const put = (r, code) => { const c = r.slice(); c[BILLCODE_COL] = code; return c; };
-  if (ymd < BILLCODE_ALL_FROM) {
-    const count = new Map();
-    for (const r of rows) count.set(r[0], (count.get(r[0]) || 0) + 1);
-    const at = rows.findIndex(r => count.get(r[0]) === 1);   // 最初の「1注文1行」の注文
-    if (at < 0) return { rows, note: 'ヤマトの分類コード：1個口の注文が無いため、入れていません', unknown: [] };
-    return { rows: rows.map((r, i) => i === at ? put(r, shops[at].code) : r), unknown: [],
-      note: `ヤマトの分類コード：試しに1枚だけ入れました（注文番号 ${rows[at][0]}／${shops[at].label} ${shops[at].code}）` };
-  }
-  const counts = BILLCODE_SHOPS.map(x => [x.label, shops.filter(s => s === x).length]).filter(([, n]) => n);
-  return { rows: rows.map((r, i) => put(r, shops[i].code)), unknown: [],
-    note: `ヤマトの分類コード：全 ${rows.length} 行に入れました（${counts.map(([l, n]) => `${l} ${n}`).join('・')}）` };
+  rows.forEach((r, i) => {
+    const s = shops[i];
+    if (!s) unknown.set(r[0], [r[0], r[24] || '（空）', BILLCODE_NO_SHOP]);
+    else if (!BILLCODE_RE.test(s.code)) unknown.set(r[0], [r[0], s.label, s.code ? `番号が3桁の数字でない（${s.code}）` : '番号が空']);
+  });
+  if (unknown.size) return { rows, note: '', unknown: [...unknown.values()] };
+  const counts = all.map(x => [x, shops.filter(s => s === x).length]).filter(([, n]) => n)
+    .sort(([a], [b]) => (a.code < b.code ? -1 : a.code > b.code ? 1 : 0));
+  return { rows: rows.map((r, i) => { const c = r.slice(); c[BILLCODE_COL] = shops[i].code; return c; }), unknown: [],
+    note: `ヤマトの分類コード：全 ${rows.length} 行に入れました（${counts.map(([x, n]) => `${x.label} ${n}`).join('・')}）` };
 }
+const BILLCODE_NO_SHOP = '店舗が分からない';
 // 知らせの1行（薄い灰色）
 function billcodeNoteItem(text) {
   const el = essResultItem('', text);
   el.style.cssText = 'display:block;margin-top:6px;background:#f4f4f5;border:1px solid #d4d4d8;color:#3f3f46;';
   return el;
 }
-// 店舗が分からない注文があって B2用CSV を作らなかったときの赤い表示（表は開いて出す）
+// 番号が決まらない注文があって B2用CSV を作らなかったときの赤い表示（表は開いて出す）
 function billcodeRenderStop(unknown) {
+  const noShop = unknown.some(x => x[2] === BILLCODE_NO_SHOP), noCode = unknown.some(x => x[2] !== BILLCODE_NO_SHOP);
   renderRakutenWarningSection(s1Results, 's1-billcode-stop',
-    `⛔ 店舗が分からない注文があるため、B2用CSVを作りませんでした：${unknown.length}件 — `
-      + '依頼主設定の Amazon の店舗名に「健康プラス研究所」か「まいど萬福堂」のどちらか1つを入れて保存し、Amazon のファイルを読み込み直してから、もう一度作ってください。'
+    `⛔ ヤマトの分類コードが決まらない注文があるため、B2用CSVを作りませんでした：${unknown.length}件 — `
+      + (noCode ? '依頼主設定の請求先分類コードが空です（または3桁の数字ではありません）。［編集］を押して入れてください。' : '')
+      + (noShop ? '店舗が分からない注文があります。依頼主設定に同じ店舗名が2つあれば、［編集］を押して店舗名を直してください。' : '')
+      + '保存したら、Amazon のファイルを読み込み直してから、もう一度作ってください。'
       + '急ぐときは、変換ボタンの上の「ヤマトの分類コードを入れない」にチェックを入れて作り直せば進めます（番号は入りません）。ピッキングリストは印刷できます',
-    ['注文番号', '店舗名'], unknown.map(([id, name]) => [id, name || '（空）']), 'error');
+    ['注文番号', '店舗', '理由'], unknown, 'error');
   document.querySelector('#s1-billcode-stop > button').click();
 }
 
@@ -6690,6 +6807,7 @@ function s2RenderDupBand() {
 // 発行済データの列名は「ご請求先分類コード」（実物）。B2用CSV と同じ「請求先分類コード」でも読む。列の無いファイルは飛ばす
 function s2BillcodeRows() {
   const out = new Map();   // 同じ送り状（同じファイルを2回読み込んだ等）は1件にする
+  const shops = billcodeShops();
   for (const { buffer } of s2Files) {
     const lines = splitCsvRecords(decodeBuffer(buffer)).filter(l => l.trim()).map(parseCsvLine);
     const heads = (lines[0] || []).map(h => h.trim());
@@ -6701,9 +6819,10 @@ function s2BillcodeRows() {
       const get = i => (r[i] || '').trim();
       const orderId = get(iId), mall = billcodeMall(orderId), date = normalizeRakutenShipDate(get(iDate));
       if (!mall || !get(iTrk) || !date) continue;   // 手入力の送り状など、どのモールの形でもない行は対象外
-      const shop = billcodeShop(orderId, get(iName));
+      const shop = billcodeShop(shops, orderId, get(iName), true);
       out.set([orderId, get(iTrk), get(iCode)].join('\t'), { orderId, date, code: get(iCode),
-        store: shop ? shop.label : `Amazon（${get(iName) || '店舗名なし'}）`, want: shop ? shop.code : '' });
+        store: shop ? shop.label : `Amazon（${get(iName) || '店舗名なし'}）`, want: shop && BILLCODE_RE.test(shop.code) ? shop.code : '',
+        noWant: shop ? '（依頼主設定の番号が空）' : '（店舗が分からない）' });
     }
   }
   return [...out.values()];
@@ -6712,21 +6831,14 @@ function s2RenderBillcodeBand() {
   const band = document.getElementById('s2-billcode-band');
   band.innerHTML = '';
   try {
-    const rows = s2BillcodeRows();
-    const trial = rows.filter(x => x.date >= BILLCODE_TRIAL_FROM && x.date < BILLCODE_ALL_FROM);
-    if (trial.length) {
-      const hit = trial.filter(x => x.code);
-      band.appendChild(billcodeNoteItem(`ヤマトの分類コードが入った送り状：${hit.length}件`
-        + (hit.length ? `（${hit.map(x => `注文番号 ${x.orderId}／${x.code}`).join('、')}）` : '')));
-    }
-    const all = rows.filter(x => x.date >= BILLCODE_ALL_FROM);
+    const all = s2BillcodeRows().filter(x => x.date >= BILLCODE_FROM);
     if (all.length && all.every(x => !x.code)) {
       band.appendChild(billcodeNoteItem('分類コードの入っていない送り状だけです'));
     } else {
       const bad = all.filter(x => !x.want || x.code !== x.want);
       renderRakutenWarningSection(band, 's2-billcode-bad', `⚠ ヤマトの分類コードが店舗と違う送り状：${bad.length}件`,
         ['注文番号', '店舗', '入っている番号', '正しい番号'],
-        bad.map(x => [x.orderId, x.store, x.code || '（空）', x.want || '（店舗が分からない）']), 'error');
+        bad.map(x => [x.orderId, x.store, x.code || '（空）', x.want || x.noWant]), 'error');
       if (bad.length) band.querySelector('#s2-billcode-bad > button').click();
     }
   } catch (e) {
